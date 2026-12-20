@@ -144,7 +144,7 @@
 
   // ---------------------------------------------------------------- data model
   function newNode(text, extra) {
-    return Object.assign({ id: uid(), text: text || '', note: '', status: '', owner: '', due: '', prio: '', color: '', collapsed: false, pos: null, children: [] }, extra || {});
+    return Object.assign({ id: uid(), text: text || '', note: '', status: '', owner: '', cat: '', due: '', prio: '', color: '', collapsed: false, pos: null, children: [] }, extra || {});
   }
   function validPos(p) {
     return p && Number.isFinite(+p.x) && Number.isFinite(+p.y) && Math.abs(p.x) < 1e5 && Math.abs(p.y) < 1e5 ? { x: +p.x, y: +p.y } : null;
@@ -160,6 +160,7 @@
       note: str(n.note, 20000),
       status: STATUS_LABEL[n.status] !== undefined ? n.status : '',
       owner: str(n.owner, 80),
+      cat: str(n.cat, 60),
       due: DATE_RE.test(n.due) ? n.due : '',
       prio: PRIO_LABEL[n.prio] !== undefined ? n.prio : '',
       color: COLOR[n.color] ? n.color : '',
@@ -641,6 +642,7 @@
   function metaRow(n, today) {
     const parts = [];
     if (n.status) parts.push(el('span', null, el('i', { class: 'sdot s-' + n.status }), STATUS_LABEL[n.status]));
+    if (n.cat) parts.push(el('span', { class: 'cat', text: n.cat }));
     if (n.owner) parts.push(el('span', { text: n.owner }));
     if (n.due) parts.push(el('span', { class: isLate(n, today) ? 'late' : '', text: (isLate(n, today) ? 'Po termínu ' : 'Do ') + fmtDate(n.due) }));
     if (n.prio === 'high') parts.push(el('span', { class: 'hi', text: 'Vysoká priorita' }));
@@ -912,7 +914,7 @@
     change(m => {
       const f = findNode(m.root, parentId); if (!f) return;
       const n = newNode('');
-      if (f.depth === 0) n.color = nextColor(m);
+      if (f.depth === 0) n.color = nextColor(m); else n.cat = f.node.cat;
       f.node.children.push(n); f.node.collapsed = false; newId = n.id;
     }, { coalesce: 'new:x' + Date.now() });
     if (!newId) return;
@@ -928,6 +930,7 @@
       const g = findNode(mm.root, id); if (!g) return;
       const n = newNode('');
       if (g.depth === 1) n.color = nextColor(mm);
+      n.cat = g.node.cat;
       g.parent.children.splice(g.index + 1, 0, n); newId = n.id;
     });
     if (!newId) return;
@@ -972,9 +975,11 @@
 
   // ---------------------------------------------------------------- inspector
   function field(label, input) { return el('label', { class: 'field' }, el('span', { class: 'lbl', text: label }), input); }
-  function owners() {
+  function owners() { return distinct('owner'); }
+  function cats() { return distinct('cat'); }
+  function distinct(k) {
     const s = new Set();
-    for (const m of liveMaps()) walk(m.root, n => { if (n.owner) s.add(n.owner); });
+    for (const m of liveMaps()) walk(m.root, n => { if (n[k]) s.add(n[k]); });
     return [...s].sort((a, b) => a.localeCompare(b, 'cs'));
   }
   function renderInspector() {
@@ -1025,6 +1030,8 @@
         p.append(el('div', { class: 'row2' },
           field('Odpovídá', el('input', { type: 'text', value: n.owner, maxlength: 80, list: 'ownersList', placeholder: 'Jméno', oninput: set('owner', true) })),
           field('Termín', el('input', { type: 'date', value: n.due, onchange: set('due') }))), dl);
+        p.append(field('Kategorie (hra nebo projekt)', el('input', { type: 'text', value: n.cat, maxlength: 60, list: 'catsList', placeholder: 'Např. Jednorožec', oninput: set('cat', true) })),
+          el('datalist', { id: 'catsList' }, cats().map(o => el('option', { value: o }))));
         p.append(field('Priorita', el('select', { onchange: set('prio') }, PRIOS.map(x => el('option', { value: x.v, selected: n.prio === x.v, text: x.label })))));
       }
       if (f.depth === 1) {
@@ -1066,7 +1073,7 @@
   // ---------------------------------------------------------------- tasks view
   function renderTasks() {
     const v = dom.tasksView; v.replaceChildren();
-    const f = Object.assign({ scope: 'all', status: 'open', owner: '', q: '', only: 'tasks', kpi: '' }, ui.taskFilter);
+    const f = Object.assign({ scope: 'all', status: 'open', owner: '', cat: '', q: '', only: 'tasks', kpi: '' }, ui.taskFilter);
     const today = todayStr(), week = addDays(today, 7);
     const rows = [];
     for (const m of liveMaps()) {
@@ -1092,6 +1099,7 @@
       el('input', { type: 'search', placeholder: 'Hledat v úkolech', value: f.q, oninput: e => { ui.taskFilter = Object.assign({}, f, { q: e.target.value }); saveUiSoon(); renderTaskTable(); } }),
       sel([['all', 'Všechny mapy'], ['current', 'Jen otevřená mapa']], f.scope, x => setF({ scope: x })),
       sel([['open', 'Neuzavřené'], ['all', 'Všechny stavy']].concat(STATUSES.filter(s => s.v).map(s => [s.v, s.label])), f.status, x => setF({ status: x })),
+      sel([['', 'Všechny kategorie'], ['-', 'Bez kategorie']].concat(cats().map(o => [o, o])), f.cat, x => setF({ cat: x })),
       sel([['', 'Kdokoli']].concat(ownerList.map(o => [o, o])), f.owner, x => setF({ owner: x })),
       sel([['tasks', 'Jen úkoly (stav, osoba nebo termín)'], ['all', 'Všechny položky map']], f.only, x => setF({ only: x }))));
     const tableHost = el('div');
@@ -1104,11 +1112,12 @@
         if (ff.status === 'open' && n.status === 'done') return false;
         if (ff.status !== 'open' && ff.status !== 'all' && n.status !== ff.status) return false;
         if (ff.owner && n.owner !== ff.owner) return false;
+        if (ff.cat === '-' ? n.cat : (ff.cat && n.cat !== ff.cat)) return false;
         if (ff.kpi === 'open' && n.status === 'done') return false;
         if (ff.kpi === 'late' && !isLate(n, today)) return false;
         if (ff.kpi === 'week' && !(n.due && n.status !== 'done' && n.due >= today && n.due <= week)) return false;
         if (ff.kpi === 'done' && n.status !== 'done') return false;
-        if (q && !(n.text + ' ' + n.note + ' ' + n.owner + ' ' + r.path.join(' ')).toLowerCase().includes(q)) return false;
+        if (q && !(n.text + ' ' + n.note + ' ' + n.owner + ' ' + n.cat + ' ' + r.path.join(' ')).toLowerCase().includes(q)) return false;
         return true;
       });
       list.sort((a, b) => (a.n.due || '9999') < (b.n.due || '9999') ? -1 : (a.n.due || '9999') > (b.n.due || '9999') ? 1 : PRIO_RANK[a.n.prio] - PRIO_RANK[b.n.prio]);
@@ -1123,14 +1132,15 @@
         const upd = (k, val) => { change(mm => { const g = findNode(mm.root, id); if (g) g.node[k] = val; }, { noRender: true }, mid); renderTasks(); };
         tb.append(el('tr', { class: n.status === 'done' ? 'done' : '' },
           el('td', null, el('div', { class: 't-text', text: n.text || 'Bez textu', onclick: () => openMap(mid, id) }), el('div', { class: 't-path', text: r.path.join(' › ') })),
+          el('td', null, el('input', { type: 'text', value: n.cat, list: 'catsAll', maxlength: 60, placeholder: '—', onchange: e => upd('cat', e.target.value.trim()) })),
           el('td', null, el('select', { onchange: e => upd('status', e.target.value) }, STATUSES.map(s => el('option', { value: s.v, selected: n.status === s.v, text: s.label })))),
           el('td', null, el('input', { type: 'text', value: n.owner, list: 'ownersAll', maxlength: 80, placeholder: '—', onchange: e => upd('owner', e.target.value.trim()) })),
           el('td', { class: isLate(n, today) ? 'late' : '' }, el('input', { type: 'date', value: n.due, onchange: e => upd('due', DATE_RE.test(e.target.value) ? e.target.value : '') })),
           el('td', null, el('select', { onchange: e => upd('prio', e.target.value) }, PRIOS.map(p => el('option', { value: p.v, selected: n.prio === p.v, text: p.label }))))));
       }
-      tableHost.append(el('datalist', { id: 'ownersAll' }, ownerList.map(o => el('option', { value: o }))),
+      tableHost.append(el('datalist', { id: 'ownersAll' }, ownerList.map(o => el('option', { value: o }))), el('datalist', { id: 'catsAll' }, cats().map(o => el('option', { value: o }))),
         el('table', { class: 'tasks' },
-          el('thead', null, el('tr', null, el('th', { text: 'Úkol', style: { width: '44%' } }), el('th', { text: 'Stav' }), el('th', { text: 'Odpovídá' }), el('th', { text: 'Termín' }), el('th', { text: 'Priorita' }))),
+          el('thead', null, el('tr', null, el('th', { text: 'Úkol', style: { width: '38%' } }), el('th', { text: 'Kategorie' }), el('th', { text: 'Stav' }), el('th', { text: 'Odpovídá' }), el('th', { text: 'Termín' }), el('th', { text: 'Priorita' }))),
           tb));
     }
     renderTaskTable();
@@ -1305,6 +1315,7 @@
     const metaTxt = n => {
       const p = [];
       if (n.status) p.push(STATUS_LABEL[n.status]);
+      if (n.cat) p.push(n.cat);
       if (n.owner) p.push(n.owner);
       if (n.due) p.push('do ' + fmtDate(n.due));
       if (n.prio) p.push('priorita ' + PRIO_LABEL[n.prio].toLowerCase());
