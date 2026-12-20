@@ -310,6 +310,16 @@ td.late input { color: var(--danger); font-weight: 600; }
   .doc-text-in { margin: 0 18px 18px; }
 }
 
+.doc-link { display: inline-flex; align-items: center; gap: 5px; margin-left: 10px; vertical-align: middle; font: 500 12px/1 var(--font); color: var(--muted); background: #fff; border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; cursor: pointer; letter-spacing: 0; }
+.doc-link:hover { border-color: var(--focus); color: var(--ink); }
+.doc-link .late { color: var(--danger); }
+.doc-body [data-k] { scroll-margin-top: 70px; border-radius: 6px; transition: background-color .6s; }
+.doc-body .flash { background: #fff7d6; }
+.doc-links { display: grid; gap: 6px; }
+.doc-links .btn { justify-content: flex-start; }
+.dlg-body p { margin: 0 0 8px; line-height: 1.5; }
+@media print { .doc-link { display: none !important; } }
+
 /* ---------- Menus, dialogs, toast ---------- */
 .menu {
   position: fixed; z-index: 50; min-width: 220px; background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 5px;

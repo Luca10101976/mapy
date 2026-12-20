@@ -678,6 +678,8 @@
     if (n.status) parts.push(el('span', null, el('i', { class: 'sdot s-' + n.status }), STATUS_LABEL[n.status]));
     if (n.cat) parts.push(el('span', { class: 'cat', text: n.cat }));
     if (n.place) parts.push(el('span', { class: 'place' }, icon('pin'), shortPlace(n.place)));
+    const dl = docsForNode(cur(), n);
+    if (dl.length) parts.push(el('span', { class: 'place', title: dl.map(d => d.title).join(', ') }, icon('file'), dl.length === 1 ? 'V podkladu' : 'V podkladech (' + dl.length + ')'));
     if (n.owner) parts.push(el('span', { text: n.owner }));
     if (n.due) parts.push(el('span', { class: isLate(n, today) ? 'late' : '', text: (isLate(n, today) ? 'Po termínu ' : 'Do ') + fmtDate(n.due) }));
     if (n.prio === 'high') parts.push(el('span', { class: 'hi', text: 'Vysoká priorita' }));
@@ -938,7 +940,9 @@
       return;
     }
     if (save && text !== f.node.text) {
+      const oldText = f.node.text;
       change(mm => { const g = findNode(mm.root, id); if (g) g.node.text = text; }, { coalesce: isNew ? 'new:' + id : null });
+      if (!isNew && oldText) setTimeout(() => offerDocRename(m.id, oldText, text), 0);
     } else if (pendingRender) renderAll();
     else renderMain();
     if (isNew && text) lastFinishedNew = id;
@@ -1055,7 +1059,10 @@
       const set = (k, coalesce) => e => change(mm => { const g = findNode(mm.root, id); if (g) g.node[k] = e.target.value; }, { coalesce: coalesce ? k + ':' + id : null });
       const title = f.depth === 0 ? 'Střed mapy' : f.depth === 1 ? 'Větev' : 'Položka';
       p.append(head(title));
-      p.append(field(f.depth === 0 ? 'Hlavní téma' : 'Text', el('textarea', { value: n.text, maxlength: 2000, oninput: set('text', true) })));
+      let textAtFocus = n.text;
+      p.append(field(f.depth === 0 ? 'Hlavní téma' : 'Text', el('textarea', { value: n.text, maxlength: 2000, oninput: set('text', true),
+        onfocus: e => { textAtFocus = e.target.value; },
+        onchange: e => { const nt = e.target.value.trim(); if (f.depth > 0 && textAtFocus && nt && nt !== textAtFocus) offerDocRename(m.id, textAtFocus, nt); textAtFocus = e.target.value; } })));
       p.append(field(f.depth === 0 ? 'Popis pod tématem' : 'Poznámka', el('textarea', { class: 'big', value: n.note, maxlength: 20000, oninput: set('note', true), placeholder: 'Podrobnosti, odkazy, souvislosti' })));
       if (f.depth > 0) {
         p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Stav' }), el('div', { class: 'seg' }, STATUSES.map(s =>
@@ -1070,6 +1077,11 @@
         p.append(field('Priorita', el('select', { onchange: set('prio') }, PRIOS.map(x => el('option', { value: x.v, selected: n.prio === x.v, text: x.label })))));
       }
       if (f.depth > 0) p.append(placeField(n));
+      if (f.depth > 0) {
+        const dl = docsForNode(m, n);
+        if (dl.length) p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'V podkladech' }),
+          el('div', { class: 'doc-links' }, dl.map(d => el('button', { class: 'btn outline wide', type: 'button', onclick: () => openDocAt(d.id, linkKey(n.text)) }, icon('file'), d.title)))));
+      }
       if (f.depth === 1) {
         p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Barva větve' }), el('div', { class: 'swatches' }, COLORS.map(c =>
           el('button', { type: 'button', class: 'swatch' + ((n.color || 'slate') === c.v ? ' on' : ''), title: c.label, 'aria-label': c.label, style: { background: c.hex },
@@ -1386,6 +1398,78 @@
 
   // ---------------------------------------------------------------- podklady (dokumenty u mapy)
   const dv = { editing: false };
+  // Propojení podle názvů: položka mapy <-> nadpis (#, ##, ###) v podkladu se stejným názvem.
+  function linkKey(t) {
+    return String(t || '').normalize('NFC').toLowerCase().replace(/\*\*/g, '')
+      .replace(/[·•|:–—\-]+/g, ' ').replace(/[?!.,;„“”"'()]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  const HEAD_RE = /^(#{1,3})\s+(.*)$/;
+  function docHeadKeys(m) {
+    const out = new Map();
+    for (const d of docsOf(m)) {
+      for (const line of String(d.text || '').split('\n')) {
+        const mt = line.match(HEAD_RE); if (!mt) continue;
+        const k = linkKey(mt[2]); if (k.length < 3) continue;
+        if (!out.has(k)) out.set(k, []);
+        if (!out.get(k).some(x => x.id === d.id)) out.get(k).push({ id: d.id, title: d.title || 'Bez názvu' });
+      }
+    }
+    return out;
+  }
+  let linkCache = { m: null, upd: -1, keys: new Map() };
+  function linkKeys(m) {
+    if (!m) return new Map();
+    if (linkCache.m !== m.id || linkCache.upd !== m.updated) linkCache = { m: m.id, upd: m.updated, keys: docHeadKeys(m) };
+    return linkCache.keys;
+  }
+  function docsForNode(m, n) { const k = linkKey(n.text); return k.length >= 3 ? (linkKeys(m).get(k) || []) : []; }
+  function nodeByKey(m, key) {
+    let hit = null;
+    walk(m.root, (x, d) => { if (!hit && d > 0 && linkKey(x.text) === key) hit = x; });
+    return hit;
+  }
+  function openDocAt(docId, key) {
+    if (editing) finishEdit(true);
+    ui.view = 'docs'; ui.docId = docId; dv.editing = false; selected = null; saveUi();
+    renderMain(); renderInspector(); updateToolbar();
+    requestAnimationFrame(() => {
+      const h = dom.docsView.querySelector('[data-k="' + CSS.escape(key) + '"]');
+      if (h) { h.scrollIntoView({ block: 'start' }); h.classList.add('flash'); setTimeout(() => h.classList.remove('flash'), 1600); }
+    });
+  }
+  function gotoNode(id) {
+    ui.view = 'map'; saveUi();
+    const m = cur(); const f = m && findNode(m.root, id);
+    if (f) { let p = f.parent; let changed = false; while (p && p !== m.root) { if (p.collapsed) { p.collapsed = false; changed = true; } const g = findNode(m.root, p.id); p = g && g.parent; }
+      if (changed) { m.updated = Date.now(); commit({ noRender: true }); } }
+    selected = { kind: 'node', id };
+    renderMain(); renderInspector(); updateToolbar(); markSelection();
+  }
+  // Po přejmenování položky nabídne stejnou změnu i v nadpisech podkladů.
+  function offerDocRename(mapId, oldText, newText) {
+    const m = ws.maps[mapId]; if (!m || m.purged) return;
+    const oldKey = linkKey(oldText), newKey = linkKey(newText);
+    if (oldKey.length < 3 || !newKey || oldKey === newKey) return;
+    const docs = linkKeys(m).get(oldKey); if (!docs || !docs.length) return;
+    const names = docs.map(d => '„' + d.title + '“').join(', ');
+    openDialog('Přejmenovat i v podkladech?', el('div', { class: 'dlg-body' },
+      el('p', { text: 'Tahle část má stejný nadpis i v podkladech: ' + names + '.' }),
+      el('p', null, 'Původně: ', el('b', { text: oldText })), el('p', null, 'Nově: ', el('b', { text: newText }))), [
+      { label: 'Nechat beze změny' },
+      { label: 'Přejmenovat i tam', primary: true, fn: () => {
+        change(mm => {
+          for (const d of docsOf(mm)) {
+            d.text = String(d.text || '').split('\n').map(line => {
+              const mt = line.match(HEAD_RE);
+              return mt && linkKey(mt[2]) === oldKey ? mt[1] + ' ' + newText : line;
+            }).join('\n');
+            d.updated = Date.now();
+          }
+        }, null, mapId);
+        toast('Nadpis je přejmenovaný i v podkladech.');
+      } },
+    ]);
+  }
   function docsOf(m) { return Array.isArray(m.docs) ? m.docs : []; }
   // Bezpečné vykreslení jednoduchého Markdownu: jen DOM uzly a textContent, žádné innerHTML.
   function mdInline(text) {
@@ -1404,7 +1488,7 @@
     if (last < text.length) out.push(text.slice(last));
     return out;
   }
-  function mdRender(src) {
+  function mdRender(src, deco) {
     const root = el('div', { class: 'doc-body' });
     const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
     let list = null, para = [];
@@ -1417,7 +1501,9 @@
       if (!line.trim()) { flush(); list = null; continue; }
       if ((mt = line.match(/^(#{1,3})\s+(.*)$/))) {
         flush(); list = null;
-        root.append(el('h' + (mt[1].length + 1), null, mdInline(mt[2])));
+        const h = el('h' + (mt[1].length + 1), { dataset: { k: linkKey(mt[2]) } }, mdInline(mt[2]));
+        if (deco) { const x = deco(mt[2]); if (x) h.append(x); }
+        root.append(h);
       } else if ((mt = line.match(/^>\s?(.*)$/))) {
         flush(); list = null;
         root.append(el('blockquote', null, mdInline(mt[1])));
@@ -1518,7 +1604,17 @@
             if (!confirm('Smazat podklad „' + (d.title || 'Bez názvu') + '“? Vrátit jde jen krokem zpět (Cmd+Z).')) return;
             change(mm => { mm.docs = docsOf(mm).filter(y => y.id !== docId); });
           } }, 'Smazat'));
-        main.append(bar, el('article', { class: 'doc-read' }, el('h1', { class: 'doc-h1', text: d.title || 'Bez názvu' }), mdRender(d.text)));
+        const today = todayStr();
+        const deco = t => {
+          const k = linkKey(t); if (k.length < 3) return null;
+          const n = nodeByKey(m, k); if (!n) return null;
+          return el('button', { class: 'doc-link', type: 'button', title: 'Ukázat v mapě', onclick: () => gotoNode(n.id) },
+            n.status ? el('i', { class: 'sdot s-' + n.status }) : null,
+            n.status ? STATUS_LABEL[n.status] : 'V mapě',
+            n.due ? el('span', { class: isLate(n, today) ? 'late' : '', text: ' · ' + (isLate(n, today) ? 'po termínu ' : 'do ') + fmtDate(n.due) }) : null,
+            n.place ? el('span', { text: ' · na trase' }) : null);
+        };
+        main.append(bar, el('article', { class: 'doc-read' }, el('h1', { class: 'doc-h1', text: d.title || 'Bez názvu' }), mdRender(d.text, deco)));
       }
     } else {
       main.append(el('div', { class: 't-empty', style: { padding: '30px' }, text: 'Tato mapa zatím nemá žádné podklady.' }));
