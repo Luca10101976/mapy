@@ -1,0 +1,1440 @@
+'use strict';
+/*
+ * Mapy – myšlenkové mapy pro řízení projektů.
+ * Jeden statický klient. Data: localStorage (offline) + Supabase RPC (mm_load / mm_save)
+ * chráněné tajným klíčem z odkazu. Veškerý uživatelský text jde do DOM přes textContent.
+ */
+(function () {
+  // Veřejný (publishable) klíč projektu. Tabulka je pro něj zavřená, smí volat jen mm_load/mm_save.
+  const SUPA_URL = 'https://iadpsfuyecirawrjfrfo.supabase.co';
+  const SUPA_KEY = 'sb_publishable__I0ycm9rPb0dZOglU__6Ag_ID51l-NG';
+
+  const LS = { ws: 'mm-ws-v1', meta: 'mm-meta-v1', key: 'mm-key', ui: 'mm-ui-v1' };
+  const KEY_RE = /^[A-Za-z0-9_-]{32,64}$/;
+  const ID_RE = /^[A-Za-z0-9_-]{4,40}$/;
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const SVGNS = 'http://www.w3.org/2000/svg';
+
+  const STATUSES = [
+    { v: '', label: 'Bez stavu' },
+    { v: 'todo', label: 'K řešení' },
+    { v: 'doing', label: 'Rozpracováno' },
+    { v: 'wait', label: 'Čeká' },
+    { v: 'block', label: 'Blokováno' },
+    { v: 'done', label: 'Hotovo' },
+  ];
+  const STATUS_LABEL = Object.fromEntries(STATUSES.map(s => [s.v, s.label]));
+  const PRIOS = [
+    { v: '', label: 'Bez priority' },
+    { v: 'high', label: 'Vysoká' },
+    { v: 'mid', label: 'Střední' },
+    { v: 'low', label: 'Nízká' },
+  ];
+  const PRIO_LABEL = Object.fromEntries(PRIOS.map(p => [p.v, p.label]));
+  const PRIO_RANK = { high: 0, mid: 1, low: 2, '': 3 };
+  const COLORS = [
+    { v: 'blue', hex: '#2563eb', soft: '#bfd3fb', label: 'Modrá' },
+    { v: 'teal', hex: '#0d9488', soft: '#a7dcd6', label: 'Tyrkysová' },
+    { v: 'amber', hex: '#d97706', soft: '#f3d3a6', label: 'Oranžová' },
+    { v: 'violet', hex: '#7c3aed', soft: '#d6c6f8', label: 'Fialová' },
+    { v: 'green', hex: '#16a34a', soft: '#b5e2c3', label: 'Zelená' },
+    { v: 'red', hex: '#dc2626', soft: '#f3c0c0', label: 'Červená' },
+    { v: 'slate', hex: '#475569', soft: '#cfd5dd', label: 'Grafitová' },
+  ];
+  const COLOR = Object.fromEntries(COLORS.map(c => [c.v, c]));
+  const NOTE_KINDS = [
+    { v: 'verify', label: 'K ověření' },
+    { v: 'decide', label: 'K rozhodnutí' },
+    { v: 'info', label: 'Poznámka' },
+  ];
+  const NOTE_LABEL = Object.fromEntries(NOTE_KINDS.map(n => [n.v, n.label]));
+
+  const GAP_X = 96, GAP_Y = 24;
+
+  // ---------------------------------------------------------------- utils
+  const $ = (s, r = document) => r.querySelector(s);
+  function uid() {
+    const b = new Uint8Array(9); crypto.getRandomValues(b);
+    return b64url(b);
+  }
+  function b64url(bytes) {
+    let s = ''; for (const x of bytes) s += String.fromCharCode(x);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function genKey() { const b = new Uint8Array(24); crypto.getRandomValues(b); return b64url(b); }
+  const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+  const num = v => (Number.isFinite(+v) ? +v : 0);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  function todayStr() {
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function addDays(s, n) {
+    const d = new Date(s + 'T12:00:00'); d.setDate(d.getDate() + n);
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+  function fmtDate(s) {
+    if (!DATE_RE.test(s)) return '';
+    const [y, m, d] = s.split('-').map(Number);
+    const yy = new Date().getFullYear();
+    return d + '. ' + m + '.' + (y !== yy ? ' ' + y : '');
+  }
+  function fmtWhen(ts) {
+    if (!ts) return '';
+    const d = new Date(ts);
+    return d.toLocaleDateString('cs-CZ', { day: 'numeric', month: 'numeric', year: 'numeric' });
+  }
+
+  function el(tag, props, ...kids) {
+    const e = document.createElement(tag);
+    if (props) {
+      for (const k of Object.keys(props)) {
+        const v = props[k];
+        if (v == null || v === false) continue;
+        if (k === 'class') e.className = v;
+        else if (k === 'text') e.textContent = v;
+        else if (k === 'dataset') Object.assign(e.dataset, v);
+        else if (k === 'style') Object.assign(e.style, v);
+        else if (k === 'value') e.value = v;
+        else if (k === 'checked' || k === 'selected' || k === 'disabled' || k === 'hidden') e[k] = !!v;
+        else if (k.startsWith('on') && typeof v === 'function') e.addEventListener(k.slice(2), v);
+        else e.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    for (const c of kids.flat(Infinity)) {
+      if (c == null || c === false) continue;
+      e.append(c.nodeType ? c : String(c));
+    }
+    return e;
+  }
+
+  const ICONS = {
+    menu: 'M4 6h16M4 12h16M4 18h16',
+    plus: 'M12 5v14M5 12h14',
+    minus: 'M5 12h14',
+    undo: 'M9 14 4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3',
+    redo: 'M15 14l5-5-5-5M20 9H9a5 5 0 0 0 0 10h3',
+    fit: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+    chevron: 'M6 9l6 6 6-6',
+    close: 'M6 6l12 12M18 6 6 18',
+    layout: 'M4 5h6v6H4zM14 5h6v4h-6zM14 13h6v6h-6zM4 15h6v4H4z',
+    trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
+    up: 'M12 19V5M6 11l6-6 6 6',
+    down: 'M12 5v14M6 13l6 6 6-6',
+    link: 'M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1',
+    download: 'M12 4v11M7 10l5 5 5-5M5 20h14',
+    upload: 'M12 20V9M7 14l5-5 5 5M5 4h14',
+    more: 'M5 12h.01M12 12h.01M19 12h.01',
+    notes: 'M5 4h14v16H5zM8 9h8M8 13h8M8 17h5',
+    copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
+    file: 'M6 3h8l4 4v14H6zM14 3v4h4',
+    restore: 'M4 12a8 8 0 1 0 3-6.2M4 4v5h5',
+    share: 'M12 3v12M7 8l5-5 5 5M5 13v7h14v-7',
+  };
+  function icon(name, cls) {
+    const s = document.createElementNS(SVGNS, 'svg');
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'icon' + (cls ? ' ' + cls : ''));
+    s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor');
+    s.setAttribute('stroke-width', name === 'more' ? '3' : '1.8');
+    s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round');
+    s.setAttribute('aria-hidden', 'true');
+    const p = document.createElementNS(SVGNS, 'path'); p.setAttribute('d', ICONS[name] || '');
+    s.append(p); return s;
+  }
+
+  // ---------------------------------------------------------------- data model
+  function newNode(text, extra) {
+    return Object.assign({ id: uid(), text: text || '', note: '', status: '', owner: '', due: '', prio: '', color: '', collapsed: false, pos: null, children: [] }, extra || {});
+  }
+  function validPos(p) {
+    return p && Number.isFinite(+p.x) && Number.isFinite(+p.y) && Math.abs(p.x) < 1e5 && Math.abs(p.y) < 1e5 ? { x: +p.x, y: +p.y } : null;
+  }
+  function normNode(n, depth, seen) {
+    if (!n || typeof n !== 'object' || depth > 14) return null;
+    let id = ID_RE.test(n.id) ? n.id : uid();
+    if (seen.has(id)) id = uid();
+    seen.add(id);
+    const out = {
+      id,
+      text: str(n.text, 2000),
+      note: str(n.note, 20000),
+      status: STATUS_LABEL[n.status] !== undefined ? n.status : '',
+      owner: str(n.owner, 80),
+      due: DATE_RE.test(n.due) ? n.due : '',
+      prio: PRIO_LABEL[n.prio] !== undefined ? n.prio : '',
+      color: COLOR[n.color] ? n.color : '',
+      collapsed: !!n.collapsed,
+      pos: validPos(n.pos),
+      children: [],
+    };
+    if (Array.isArray(n.children)) {
+      for (const c of n.children.slice(0, 400)) { const x = normNode(c, depth + 1, seen); if (x) out.children.push(x); }
+    }
+    return out;
+  }
+  function normMap(m) {
+    if (!m || typeof m !== 'object' || !ID_RE.test(m.id)) return null;
+    if (m.purged) return { id: m.id, purged: true, updated: num(m.updated) };
+    const seen = new Set();
+    return {
+      id: m.id,
+      title: str(m.title, 300),
+      subtitle: str(m.subtitle, 1000),
+      source: str(m.source, 1000),
+      root: normNode(m.root, 0, seen) || newNode('Hlavní téma'),
+      notes: (Array.isArray(m.notes) ? m.notes : []).slice(0, 50).filter(n => n && typeof n === 'object').map(n => ({
+        id: ID_RE.test(n.id) ? n.id : uid(),
+        kind: NOTE_LABEL[n.kind] ? n.kind : 'info',
+        text: str(n.text, 4000),
+      })),
+      created: num(m.created) || Date.now(),
+      updated: num(m.updated),
+      deleted: num(m.deleted),
+    };
+  }
+  function normWs(w) {
+    const out = { v: 1, maps: {}, order: [] };
+    if (w && typeof w === 'object' && w.maps && typeof w.maps === 'object') {
+      for (const id of Object.keys(w.maps)) {
+        const m = normMap(w.maps[id]);
+        if (m && m.id === id) out.maps[id] = m;
+      }
+    }
+    const ord = w && Array.isArray(w.order) ? w.order : [];
+    for (const id of ord) if (out.maps[id] && !out.order.includes(id)) out.order.push(id);
+    for (const id of Object.keys(out.maps)) if (!out.order.includes(id)) out.order.push(id);
+    return out;
+  }
+  function mergeWs(a, b) {
+    const out = { v: 1, maps: {}, order: [] };
+    const ids = [...a.order, ...b.order.filter(id => !a.order.includes(id))];
+    for (const id of ids) {
+      const x = a.maps[id], y = b.maps[id];
+      if (!x) out.maps[id] = y; else if (!y) out.maps[id] = x;
+      else out.maps[id] = (y.updated || 0) > (x.updated || 0) ? y : x;
+      if (out.maps[id]) out.order.push(id);
+    }
+    return out;
+  }
+  function walk(n, fn, depth = 0, parent = null) {
+    if (fn(n, depth, parent) === false) return false;
+    for (const c of n.children) if (walk(c, fn, depth + 1, n) === false) return false;
+  }
+  function findNode(root, id) {
+    let res = null;
+    walk(root, (n, depth, parent) => {
+      if (n.id === id) { res = { node: n, parent, depth, index: parent ? parent.children.indexOf(n) : -1 }; return false; }
+    });
+    return res;
+  }
+  function isTask(n) { return !!(n.status || n.due || n.owner); }
+  function isLate(n, today) { return !!(n.due && n.due < today && n.status !== 'done'); }
+  function mapStats(m) {
+    const t = todayStr(); let open = 0, late = 0, done = 0, total = 0;
+    walk(m.root, (n, d) => {
+      if (d === 0 || !isTask(n)) return;
+      total++;
+      if (n.status === 'done') done++; else open++;
+      if (isLate(n, t)) late++;
+    });
+    return { open, late, done, total };
+  }
+  function nextColor(m) {
+    const used = m.root.children.map(c => c.color);
+    const order = ['blue', 'teal', 'amber', 'violet', 'green', 'red', 'slate'];
+    return order.find(c => !used.includes(c)) || order[m.root.children.length % order.length];
+  }
+
+  // ---------------------------------------------------------------- templates
+  function mk(text, kids, extra) { return newNode(text, Object.assign({ children: (kids || []).map(k => (typeof k === 'string' ? newNode(k) : k)) }, extra || {})); }
+  const TEMPLATES = [
+    { id: 'blank', name: 'Prázdná mapa', desc: 'Střed a dvě větve. Zbytek doplníte sami.',
+      build: () => ({ title: 'Nová mapa', subtitle: '', root: mk('Hlavní téma', [mk('Větev', [], { color: 'blue' }), mk('Větev', [], { color: 'teal' })]), notes: [] }) },
+    { id: 'project', name: 'Projekt', desc: 'Cíle, rozsah, harmonogram, tým, rozpočet a rizika.',
+      build: () => ({ title: 'Nový projekt', subtitle: 'Přehled projektu na jednu stránku', root: mk('Název projektu', [
+        mk('Cíle', ['Hlavní cíl', 'Jak poznáme úspěch'], { color: 'blue' }),
+        mk('Rozsah', ['Co je součástí', 'Co součástí není'], { color: 'teal' }),
+        mk('Harmonogram', ['Start', 'Milník', 'Předání'], { color: 'amber' }),
+        mk('Tým a role', ['Vlastník projektu', 'Realizace'], { color: 'violet' }),
+        mk('Rozpočet', ['Odhad nákladů', 'Rezerva'], { color: 'green' }),
+        mk('Rizika', ['Riziko a opatření'], { color: 'red' }),
+      ], { note: 'Proč projekt děláme, jednou větou.' }), notes: [{ id: uid(), kind: 'decide', text: 'Co je potřeba schválit před startem.' }] }) },
+    { id: 'meeting', name: 'Porada', desc: 'Program, rozhodnutí, úkoly s termíny a otevřené otázky.',
+      build: () => ({ title: 'Porada ' + fmtDate(todayStr()), subtitle: 'Účastníci:', root: mk('Téma porady', [
+        mk('Program', ['Bod 1', 'Bod 2'], { color: 'slate' }),
+        mk('Rozhodnutí', [], { color: 'violet' }),
+        mk('Úkoly', [mk('Úkol', [], { status: 'todo', due: addDays(todayStr(), 7) })], { color: 'blue' }),
+        mk('Otevřené otázky', [], { color: 'amber' }),
+      ]), notes: [{ id: uid(), kind: 'info', text: 'Další schůzka:' }] }) },
+    { id: 'strategy', name: 'Strategie', desc: 'Vize, cíle, iniciativy, metriky, zdroje a rizika.',
+      build: () => ({ title: 'Strategie', subtitle: 'Kam chceme dojít a jak', root: mk('Vize', [
+        mk('Cíle na rok', [], { color: 'blue' }),
+        mk('Klíčové iniciativy', [], { color: 'teal' }),
+        mk('Metriky', [], { color: 'green' }),
+        mk('Zdroje a lidé', [], { color: 'violet' }),
+        mk('Rizika', [], { color: 'red' }),
+        mk('Co nebudeme dělat', [], { color: 'slate' }),
+      ]), notes: [] }) },
+    { id: 'swot', name: 'SWOT', desc: 'Silné a slabé stránky, příležitosti a hrozby.',
+      build: () => ({ title: 'SWOT analýza', subtitle: '', root: mk('Téma', [
+        mk('Silné stránky', [], { color: 'green' }),
+        mk('Příležitosti', [], { color: 'blue' }),
+        mk('Slabé stránky', [], { color: 'amber' }),
+        mk('Hrozby', [], { color: 'red' }),
+      ]), notes: [{ id: uid(), kind: 'decide', text: 'Co z toho plyne:' }] }) },
+    { id: 'decision', name: 'Rozhodnutí', desc: 'Možnosti, kritéria, argumenty a doporučení.',
+      build: () => ({ title: 'Rozhodnutí', subtitle: 'Co přesně rozhodujeme a do kdy', root: mk('Otázka k rozhodnutí', [
+        mk('Možnosti', ['Varianta A', 'Varianta B'], { color: 'blue' }),
+        mk('Kritéria', ['Náklady', 'Čas', 'Dopad'], { color: 'slate' }),
+        mk('Pro', [], { color: 'green' }),
+        mk('Proti', [], { color: 'red' }),
+        mk('Doporučení', [], { color: 'violet' }),
+      ]), notes: [{ id: uid(), kind: 'verify', text: 'Co je třeba ověřit, než rozhodneme.' }] }) },
+  ];
+
+  // ---------------------------------------------------------------- state
+  function loadJSON(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } }
+  let ws = normWs(loadJSON(LS.ws, null));
+  let meta = Object.assign({ rev: 0, dirty: false }, loadJSON(LS.meta, {}));
+  const ui = Object.assign({ currentId: null, view: 'map', showNotes: true, cams: {}, taskFilter: {} }, loadJSON(LS.ui, {}));
+  if (!ui.cams || typeof ui.cams !== 'object') ui.cams = {};
+  if (!ui.taskFilter || typeof ui.taskFilter !== 'object') ui.taskFilter = {};
+  let selected = null;              // { kind: 'node'|'map'|'note'|'source', id }
+  let editing = null;               // inline edit state
+  let pendingRender = false;
+  let lay = null;                   // last layout { boxes, bbox }
+  let changeCounter = 0;
+  const hist = {};
+
+  // Secret key from link (?k=) or local storage
+  let key;
+  (function initKey() {
+    const params = new URLSearchParams(location.search);
+    const fromUrl = params.get('k');
+    const stored = localStorage.getItem(LS.key);
+    if (fromUrl && KEY_RE.test(fromUrl)) {
+      if (stored && stored !== fromUrl) {
+        // Připojení k jinému prostoru: místní mapy se k němu přidají (nic se neztratí).
+        meta = { rev: 0, dirty: liveMaps().length > 0 };
+      }
+      key = fromUrl;
+    } else {
+      key = stored && KEY_RE.test(stored) ? stored : genKey();
+      if (!stored) meta = { rev: 0, dirty: false };
+    }
+    localStorage.setItem(LS.key, key);
+    params.set('k', key);
+    history.replaceState(null, '', location.pathname + '?' + params.toString());
+  })();
+
+  function liveMaps() { return ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && !m.deleted); }
+  function cur() { const m = ws.maps[ui.currentId]; return m && !m.purged && !m.deleted ? m : null; }
+  function saveUi() { try { localStorage.setItem(LS.ui, JSON.stringify(ui)); } catch (e) { /* ignore */ } }
+  let uiTimer = 0;
+  function saveUiSoon() { clearTimeout(uiTimer); uiTimer = setTimeout(saveUi, 400); }
+  function saveLocal() {
+    try {
+      localStorage.setItem(LS.ws, JSON.stringify(ws));
+      localStorage.setItem(LS.meta, JSON.stringify(meta));
+    } catch (e) { toast('V zařízení došlo místo pro uložení map.'); }
+  }
+
+  // ---------------------------------------------------------------- mutations & undo
+  function change(fn, opts, mapId) {
+    opts = opts || {};
+    const m = mapId ? ws.maps[mapId] : cur();
+    if (!m || m.purged) return;
+    const h = hist[m.id] || (hist[m.id] = { u: [], r: [], lastKey: null, lastT: 0 });
+    const now = Date.now();
+    if (!(opts.coalesce && h.lastKey === opts.coalesce && now - h.lastT < 1500)) {
+      h.u.push(JSON.stringify(m)); if (h.u.length > 120) h.u.shift();
+      h.r.length = 0;
+    }
+    h.lastKey = opts.coalesce || null; h.lastT = now;
+    fn(m);
+    m.updated = Date.now();
+    commit(opts);
+  }
+  function commit(opts) {
+    opts = opts || {};
+    meta.dirty = true; changeCounter++;
+    saveLocal(); schedulePush();
+    renderSidebar();
+    if (!opts.noRender) renderMain();
+    updateToolbar();
+  }
+  function undo() {
+    const m = cur(); if (!m) return; const h = hist[m.id]; if (!h || !h.u.length) return;
+    h.r.push(JSON.stringify(m));
+    const prev = normMap(JSON.parse(h.u.pop())); prev.updated = Date.now();
+    ws.maps[m.id] = prev; h.lastKey = null;
+    commit(); renderInspector();
+  }
+  function redo() {
+    const m = cur(); if (!m) return; const h = hist[m.id]; if (!h || !h.r.length) return;
+    h.u.push(JSON.stringify(m));
+    const next = normMap(JSON.parse(h.r.pop())); next.updated = Date.now();
+    ws.maps[m.id] = next; h.lastKey = null;
+    commit(); renderInspector();
+  }
+
+  // ---------------------------------------------------------------- sync
+  const sync = { pushing: false, again: false, timer: 0, state: 'idle', retry: 0 };
+  async function rpc(fn, body) {
+    const r = await fetch(SUPA_URL + '/rest/v1/rpc/' + fn, {
+      method: 'POST', cache: 'no-store', referrerPolicy: 'no-referrer',
+      headers: { apikey: SUPA_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }
+  function setSync(state, text) {
+    sync.state = state;
+    const s = $('#syncStatus'); if (!s) return;
+    s.className = state; $('.txt', s).textContent = text;
+  }
+  function schedulePush() {
+    clearTimeout(sync.timer);
+    setSync('busy', 'Ukládám');
+    sync.timer = setTimeout(push, 900);
+  }
+  function applyRemote(data, rev) {
+    const remote = normWs(data);
+    ws = meta.dirty ? mergeWs(ws, remote) : remote;
+    meta.rev = rev;
+    saveLocal();
+    if (!cur()) ui.currentId = (liveMaps()[0] || {}).id || null;
+    renderAllSafe();
+  }
+  async function push() {
+    if (sync.pushing) { sync.again = true; return; }
+    if (!navigator.onLine) { setSync('err', 'Offline, uloženo v zařízení'); return; }
+    sync.pushing = true;
+    try {
+      for (let i = 0; i < 5; i++) {
+        const startCounter = changeCounter;
+        const r = await rpc('mm_save', { p_key: key, p_data: ws, p_base_rev: meta.rev });
+        if (r && r.ok) {
+          meta.rev = r.rev;
+          if (changeCounter === startCounter) meta.dirty = false;
+          saveLocal(); setSync('ok', 'Uloženo');
+          break;
+        }
+        if (r && r.reason === 'conflict') { meta.dirty = true; applyRemote(r.data, r.rev); continue; }
+        if (r && r.reason === 'rate') { setSync('busy', 'Ukládám později'); setTimeout(push, 30000); break; }
+        if (r && r.reason === 'size') { setSync('err', 'Mapy jsou příliš velké'); toast('Mapy jsou na uložení příliš velké. Zkuste některé smazat z koše.'); break; }
+        if (r && r.reason === 'full') { setSync('err', 'Úložiště je plné'); break; }
+        setSync('err', 'Nepodařilo se uložit'); break;
+      }
+    } catch (e) {
+      setSync('err', navigator.onLine ? 'Nepodařilo se uložit, zkusím znovu' : 'Offline, uloženo v zařízení');
+      clearTimeout(sync.timer); sync.timer = setTimeout(push, 15000);
+    } finally {
+      sync.pushing = false;
+      if (sync.again) { sync.again = false; schedulePush(); }
+    }
+  }
+  async function pull() {
+    if (sync.pushing || !navigator.onLine) return;
+    try {
+      const r = await rpc('mm_load', { p_key: key });
+      if (!r) { if (liveMaps().length || meta.dirty) { meta.dirty = true; await push(); } else setSync('ok', 'Připraveno'); return; }
+      if (r.rev !== meta.rev) {
+        applyRemote(r.data, r.rev);
+        if (meta.dirty) await push(); else setSync('ok', 'Uloženo');
+      } else if (meta.dirty) { await push(); } else setSync('ok', 'Uloženo');
+    } catch (e) { setSync('err', navigator.onLine ? 'Server nedostupný' : 'Offline, uloženo v zařízení'); }
+  }
+  function renderAllSafe() {
+    if (editing || isTyping()) { pendingRender = true; renderSidebar(); return; }
+    renderAll();
+  }
+  function isTyping() {
+    const a = document.activeElement;
+    return a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable) && $('#inspector').contains(a);
+  }
+
+  // ---------------------------------------------------------------- rendering: shell
+  const dom = {};
+  function renderAll() {
+    pendingRender = false;
+    renderSidebar(); renderMain(); renderInspector(); updateToolbar();
+  }
+  function renderSidebar() {
+    const list = dom.mapList; list.replaceChildren();
+    const q = dom.search.value.trim().toLowerCase();
+    const maps = liveMaps().filter(m => !q || (m.title + ' ' + m.root.text).toLowerCase().includes(q));
+    if (!maps.length) list.append(el('div', { class: 'side-empty', text: q ? 'Nic nenalezeno.' : 'Zatím žádné mapy.' }));
+    for (const m of maps) {
+      const st = mapStats(m);
+      const sub = el('span', { class: 's' });
+      if (st.total) {
+        sub.append(st.open + ' otevřených');
+        if (st.late) sub.append(' · ', el('span', { class: 'late', text: st.late + ' po termínu' }));
+      } else sub.append('Upraveno ' + fmtWhen(m.updated || m.created));
+      list.append(el('button', {
+        class: 'map-link' + (m.id === ui.currentId ? ' active' : ''), type: 'button',
+        onclick: () => openMap(m.id),
+      }, el('span', { class: 't', text: m.title || m.root.text || 'Bez názvu' }), sub));
+    }
+  }
+  function openMap(id, nodeId) {
+    if (editing) finishEdit(true);
+    ui.currentId = id; ui.view = 'map'; saveUi();
+    selected = nodeId ? { kind: 'node', id: nodeId } : null;
+    closeSidebar();
+    renderAll();
+    if (nodeId) centerOn(nodeId);
+  }
+  function renderMain() {
+    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.view === ui.view);
+    const isMap = ui.view === 'map';
+    dom.mapView.hidden = !isMap; dom.tasksView.hidden = isMap;
+    const m = cur();
+    dom.titleBar.textContent = isMap && m ? (m.title || m.root.text || '') : '';
+    if (isMap) renderMap(); else renderTasks();
+  }
+  function updateToolbar() {
+    const tools = dom.tools; tools.replaceChildren();
+    const m = cur();
+    if (ui.view !== 'map' || !m) return;
+    const h = hist[m.id];
+    tools.append(
+      btnIcon('undo', 'Zpět (Cmd+Z)', undo, !(h && h.u.length)),
+      btnIcon('redo', 'Znovu (Cmd+Shift+Z)', redo, !(h && h.r.length)),
+      el('span', { class: 'tool-sep hide-narrow' }),
+      el('button', { class: 'btn hide-narrow' + (ui.showNotes ? ' on' : ''), type: 'button', title: 'Zobrazit poznámky u položek',
+        onclick: () => { ui.showNotes = !ui.showNotes; saveUi(); renderMap(); updateToolbar(); } }, icon('notes'), 'Poznámky'),
+      el('button', { class: 'btn hide-narrow', type: 'button', title: 'Rozmístit větve automaticky', onclick: autoLayout }, icon('layout'), 'Uspořádat'),
+      el('span', { class: 'tool-sep hide-narrow' }),
+      btnIcon('minus', 'Oddálit', () => zoomBy(1 / 1.2)),
+      el('button', { id: 'zoomLabel', type: 'button', title: 'Celá mapa', onclick: fitView, text: Math.round(cam().z * 100) + ' %' }),
+      btnIcon('plus', 'Přiblížit', () => zoomBy(1.2)),
+      btnIcon('fit', 'Celá mapa', fitView),
+      el('span', { class: 'tool-sep' }),
+      btnIcon('more', 'Další akce', e => openMapMenu(e.currentTarget)),
+    );
+  }
+  function btnIcon(name, title, fn, disabled) {
+    return el('button', { class: 'icon-btn', type: 'button', title, 'aria-label': title, disabled: !!disabled, onclick: fn }, icon(name));
+  }
+
+  // ---------------------------------------------------------------- rendering: map
+  function cam() {
+    const id = ui.currentId || '_';
+    let c = ui.cams[id];
+    if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y) || !Number.isFinite(c.z)) { c = ui.cams[id] = { x: 0, y: 0, z: 1, fresh: true }; }
+    return c;
+  }
+  function applyCam() {
+    const c = cam();
+    dom.world.style.transform = 'translate(' + c.x + 'px,' + c.y + 'px) scale(' + c.z + ')';
+    const zl = $('#zoomLabel'); if (zl) zl.textContent = Math.round(c.z * 100) + ' %';
+    saveUiSoon();
+  }
+
+  function renderMap() {
+    const m = cur();
+    dom.nodes.replaceChildren(); dom.links.replaceChildren();
+    if (!m) { lay = null; renderEmpty(); return; }
+    dom.empty.hidden = true; dom.viewport.hidden = false;
+
+    const head = el('div', { class: 'map-head' + (m.title ? '' : ' ph'), dataset: { kind: 'map' } },
+      el('h1', { text: m.title || 'Název mapy' }), m.subtitle ? el('p', { text: m.subtitle }) : null);
+    const center = buildCenter(m.root);
+    const cards = m.root.children.map(c => ({ node: c, el: buildCard(c) }));
+    const notes = m.notes.length ? el('div', { class: 'notes-bar' }, m.notes.map(n =>
+      el('div', { class: 'note-row k-' + n.kind, dataset: { noteId: n.id } }, el('b', { text: NOTE_LABEL[n.kind] }), el('span', { text: n.text || '…' })))) : null;
+    const source = m.source ? el('div', { class: 'source-line', dataset: { kind: 'source' }, text: m.source }) : null;
+
+    dom.nodes.append(head, center, ...cards.map(c => c.el));
+    if (notes) dom.nodes.append(notes);
+    if (source) dom.nodes.append(source);
+    lay = layout(m, { head, center, cards, notes, source });
+    drawLinks(m);
+    markSelection();
+    const c = cam();
+    if (c.fresh) { delete c.fresh; fitView(); } else applyCam();
+  }
+
+  function place(e, x, y) { e.style.left = x + 'px'; e.style.top = y + 'px'; }
+  function layout(m, els) {
+    const boxes = new Map();
+    const cw = els.center.offsetWidth, ch = els.center.offsetHeight;
+    const cx = -cw / 2, cy = -ch / 2;
+    place(els.center, cx, cy); boxes.set(m.root.id, { x: cx, y: cy, w: cw, h: ch });
+
+    const ks = els.cards;
+    const n = ks.length, nLeft = Math.ceil(n / 2);
+    const anyPos = ks.some(k => k.node.pos);
+    const cols = { L: [], R: [] };
+    ks.forEach((k, i) => {
+      k.w = k.el.offsetWidth; k.h = k.el.offsetHeight;
+      if (anyPos && k.node.pos) { k.x = k.node.pos.x; k.y = k.node.pos.y; k.done = true; }
+      else if (!anyPos) cols[i < nLeft ? 'L' : 'R'].push(k);
+    });
+    const xL = cx - GAP_X - 320, xR = cx + cw + GAP_X;
+    for (const side of ['L', 'R']) {
+      const col = cols[side];
+      const total = col.reduce((s, k) => s + k.h, 0) + GAP_Y * Math.max(0, col.length - 1);
+      let y = -total / 2;
+      for (const k of col) { k.x = side === 'L' ? xL : xR; k.y = y; y += k.h + GAP_Y; k.done = true; }
+    }
+    for (const k of ks) {
+      if (k.done) continue;
+      const placed = ks.filter(o => o.done);
+      const left = placed.filter(o => o.x + o.w / 2 < 0), right = placed.filter(o => o.x + o.w / 2 >= 0);
+      const side = left.length < right.length ? 'L' : 'R';
+      const arr = side === 'L' ? left : right;
+      k.x = side === 'L' ? xL : xR;
+      k.y = arr.length ? Math.max(...arr.map(o => o.y + o.h)) + GAP_Y : -k.h / 2;
+      k.done = true;
+    }
+    for (const k of ks) { place(k.el, k.x, k.y); boxes.set(k.node.id, { x: k.x, y: k.y, w: k.w, h: k.h }); }
+
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const b of boxes.values()) { minX = Math.min(minX, b.x); minY = Math.min(minY, b.y); maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h); }
+    const width = Math.max(maxX - minX, 560);
+    if (els.notes) {
+      els.notes.style.width = width + 'px';
+      place(els.notes, minX, maxY + 36);
+      maxY = maxY + 36 + els.notes.offsetHeight;
+    }
+    if (els.source) {
+      els.source.style.width = width + 'px';
+      place(els.source, minX, maxY + 18);
+      maxY = maxY + 18 + els.source.offsetHeight;
+    }
+    els.head.style.width = Math.min(width, 900) + 'px';
+    const hh = els.head.offsetHeight;
+    place(els.head, minX, minY - hh - 40);
+    minY = minY - hh - 40;
+    maxX = Math.max(maxX, minX + width);
+    return { boxes, bbox: { minX, minY, maxX, maxY } };
+  }
+  function drawLinks(m) {
+    dom.links.replaceChildren();
+    if (!lay) return;
+    const c = lay.boxes.get(m.root.id);
+    const ccx = c.x + c.w / 2, ccy = c.y + c.h / 2;
+    for (const k of m.root.children) {
+      const b = lay.boxes.get(k.id); if (!b) continue;
+      const right = b.x + b.w / 2 >= ccx;
+      const sx = right ? c.x + c.w : c.x;
+      const ty = b.y + Math.min(26, b.h / 2);
+      const sy = ccy + clamp((ty - ccy) * 0.15, -c.h / 2 + 14, c.h / 2 - 14);
+      const ex = right ? b.x : b.x + b.w;
+      const dx = (ex - sx) * 0.5;
+      const p = document.createElementNS(SVGNS, 'path');
+      p.setAttribute('d', 'M' + sx + ',' + sy + ' C' + (sx + dx) + ',' + sy + ' ' + (ex - dx) + ',' + ty + ' ' + ex + ',' + ty);
+      p.setAttribute('stroke', (COLOR[k.color] || COLOR.slate).soft);
+      dom.links.append(p);
+    }
+  }
+  function buildCenter(root) {
+    return el('div', { class: 'center', dataset: { id: root.id } },
+      el('div', { class: 'ctext', dataset: { textFor: root.id, ph: 'Hlavní téma' }, text: root.text }),
+      root.note ? el('div', { class: 'cnote', text: root.note }) : null,
+      el('button', { class: 'add-branch', type: 'button', dataset: { act: 'add-branch' } }, icon('plus'), 'Větev'));
+  }
+  function metaRow(n, today) {
+    const parts = [];
+    if (n.status) parts.push(el('span', null, el('i', { class: 'sdot s-' + n.status }), STATUS_LABEL[n.status]));
+    if (n.owner) parts.push(el('span', { text: n.owner }));
+    if (n.due) parts.push(el('span', { class: isLate(n, today) ? 'late' : '', text: (isLate(n, today) ? 'Po termínu ' : 'Do ') + fmtDate(n.due) }));
+    if (n.prio === 'high') parts.push(el('span', { class: 'hi', text: 'Vysoká priorita' }));
+    return parts.length ? el('div', { class: 'meta' }, parts) : null;
+  }
+  function buildItems(children, depth, today) {
+    const ul = el('ul', { class: 'items' });
+    for (const n of children) {
+      const li = el('li', { class: 'item depth' + depth + (n.status === 'done' ? ' done' : '') },
+        el('div', { class: 'item-main', dataset: { id: n.id } },
+          el('div', { class: 'itext', dataset: { textFor: n.id, ph: 'Napište text' }, text: n.text }),
+          ui.showNotes && n.note ? el('div', { class: 'inote', text: n.note }) : null,
+          metaRow(n, today)));
+      if (n.children.length && !n.collapsed) li.append(buildItems(n.children, depth + 1, today));
+      else if (n.children.length && n.collapsed) li.firstChild.append(el('div', { class: 'meta' }, el('span', { text: '+ ' + n.children.length + ' skryté' })));
+      ul.append(li);
+    }
+    return ul;
+  }
+  function buildCard(n) {
+    const today = todayStr();
+    const col = COLOR[n.color] || COLOR.slate;
+    let total = 0, done = 0;
+    walk(n, (x, d) => { if (d > 0 && x.status) { total++; if (x.status === 'done') done++; } });
+    const card = el('div', { class: 'card' + (n.collapsed ? ' collapsed' : ''), dataset: { id: n.id } },
+      el('div', { class: 'card-head' },
+        el('div', { class: 'ttl', dataset: { textFor: n.id, ph: 'Název větve' }, text: n.text }),
+        n.children.length ? el('button', { class: 'collapse-btn', type: 'button', title: n.collapsed ? 'Rozbalit' : 'Sbalit', dataset: { act: 'collapse' } }, icon('chevron')) : null),
+      (ui.showNotes && n.note) || metaRow(n, today) ? el('div', { class: 'card-sub' }, ui.showNotes && n.note ? el('div', { class: 'inote', text: n.note }) : null, metaRow(n, today)) : null,
+      total ? el('div', { class: 'progress' }, el('div', { class: 'bar' }, el('i', { style: { width: Math.round(done / total * 100) + '%' } })), done + ' z ' + total + ' hotovo') : null,
+      n.children.length && !n.collapsed ? buildItems(n.children, 1, today) : null,
+      el('button', { class: 'add-item', type: 'button', dataset: { act: 'add-item' } }, icon('plus'), 'Položka'));
+    card.style.setProperty('--accent', col.hex);
+    return card;
+  }
+  function markSelection() {
+    for (const e of dom.nodes.querySelectorAll('.sel-node')) e.classList.remove('sel-node');
+    if (!selected) return;
+    let t = null;
+    if (selected.kind === 'node') {
+      t = dom.nodes.querySelector('[data-id="' + CSS.escape(selected.id) + '"]');
+    } else if (selected.kind === 'note') t = dom.nodes.querySelector('[data-note-id="' + CSS.escape(selected.id) + '"]');
+    else if (selected.kind === 'map') t = dom.nodes.querySelector('.map-head');
+    else if (selected.kind === 'source') t = dom.nodes.querySelector('.source-line');
+    if (t) t.classList.add('sel-node');
+  }
+  function renderEmpty() {
+    dom.viewport.hidden = true; dom.empty.hidden = false;
+    dom.empty.replaceChildren(el('div', { class: 'empty-inner' },
+      el('h2', { text: liveMaps().length ? 'Vyberte mapu vlevo nebo založte novou' : 'Založte první mapu' }),
+      el('p', { text: 'Začněte prázdnou mapou nebo šablonou. Vše se ukládá automaticky a synchronizuje mezi Macem a iPadem.' }),
+      templateGrid()));
+  }
+  function templateGrid(after) {
+    return el('div', { class: 'tpl-grid' }, TEMPLATES.map(t =>
+      el('button', { class: 'tpl', type: 'button', onclick: () => { createMap(t); if (after) after(); } }, el('b', { text: t.name }), el('span', { text: t.desc }))));
+  }
+  function createMap(t) {
+    const base = t.build();
+    const m = normMap(Object.assign({ id: uid(), created: Date.now(), updated: Date.now(), source: '' }, base));
+    ws.maps[m.id] = m; ws.order.unshift(m.id);
+    ui.currentId = m.id; ui.view = 'map';
+    selected = { kind: 'map' };
+    commit({ noRender: true }); saveUi();
+    renderAll();
+    fitView(); // panel vpravo už je otevřený, mapu vejdeme do zbylého místa
+    toast('Mapa založena. Klepnutím na libovolnou část ji upravíte.');
+  }
+
+  // ---------------------------------------------------------------- camera
+  function zoomTo(px, py, z) {
+    const c = cam(); const r = dom.viewport.getBoundingClientRect();
+    const x = px - r.left, y = py - r.top;
+    z = clamp(z, 0.15, 2.5);
+    const wx = (x - c.x) / c.z, wy = (y - c.y) / c.z;
+    c.z = z; c.x = x - wx * z; c.y = y - wy * z;
+    applyCam();
+  }
+  function zoomBy(f) { const r = dom.viewport.getBoundingClientRect(); zoomTo(r.left + r.width / 2, r.top + r.height / 2, cam().z * f); }
+  function fitView() {
+    if (!lay) return;
+    const c = cam(); const r = dom.viewport.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const b = lay.bbox; const w = b.maxX - b.minX, h = b.maxY - b.minY;
+    const z = clamp(Math.min((r.width - 64) / w, (r.height - 64) / h, 1.1), 0.15, 2.5);
+    c.z = z; c.x = (r.width - w * z) / 2 - b.minX * z; c.y = (r.height - h * z) / 2 - b.minY * z;
+    applyCam();
+  }
+  function centerOn(id) {
+    if (!lay) return;
+    const e = dom.nodes.querySelector('[data-id="' + CSS.escape(id) + '"]'); if (!e) return;
+    const c = cam(); const vr = dom.viewport.getBoundingClientRect(); const er = e.getBoundingClientRect();
+    c.x += (vr.left + vr.width / 2) - (er.left + er.width / 2);
+    c.y += (vr.top + vr.height / 2) - (er.top + er.height / 2);
+    applyCam();
+  }
+  function autoLayout() {
+    change(m => { for (const k of m.root.children) k.pos = null; });
+    fitView();
+  }
+
+  // ---------------------------------------------------------------- pointer interaction
+  const pointers = new Map();
+  let gesture = null;
+  let suppressClick = false;
+  let lastTap = { id: null, t: 0 };
+
+  function onPointerDown(e) {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (e.target.closest('button, input, textarea, select, .editing')) return;
+    if (editing) finishEdit(true);
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const c = cam();
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      gesture = { type: 'pinch', d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, z0: c.z, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, c0: { x: c.x, y: c.y } };
+      return;
+    }
+    if (pointers.size > 2) return;
+    const head = e.target.closest('.card-head');
+    const card = head && head.closest('.card');
+    if (card) gesture = { type: 'drag', id: card.dataset.id, el: card, sx: e.clientX, sy: e.clientY, moved: false, b0: Object.assign({}, lay.boxes.get(card.dataset.id)) };
+    else gesture = { type: 'pan', sx: e.clientX, sy: e.clientY, c0: { x: c.x, y: c.y }, moved: false };
+  }
+  function onPointerMove(e) {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (!gesture) return;
+    const c = cam();
+    if (gesture.type === 'pinch' && pointers.size >= 2) {
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const r = dom.viewport.getBoundingClientRect();
+      const z = clamp(gesture.z0 * d / gesture.d0, 0.15, 2.5);
+      const wx = (gesture.mx - r.left - gesture.c0.x) / gesture.z0, wy = (gesture.my - r.top - gesture.c0.y) / gesture.z0;
+      c.z = z; c.x = mx - r.left - wx * z; c.y = my - r.top - wy * z;
+      applyCam(); suppressClick = true;
+      return;
+    }
+    const dx = e.clientX - gesture.sx, dy = e.clientY - gesture.sy;
+    if (!gesture.moved && Math.hypot(dx, dy) < 5) return;
+    gesture.moved = true; suppressClick = true;
+    if (gesture.type === 'pan') {
+      dom.viewport.classList.add('panning');
+      c.x = gesture.c0.x + dx; c.y = gesture.c0.y + dy; applyCam();
+    } else if (gesture.type === 'drag') {
+      const b = lay.boxes.get(gesture.id);
+      b.x = gesture.b0.x + dx / c.z; b.y = gesture.b0.y + dy / c.z;
+      place(gesture.el, b.x, b.y);
+      drawLinks(cur());
+    }
+  }
+  function onPointerUp(e) {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.delete(e.pointerId);
+    dom.viewport.classList.remove('panning');
+    const g = gesture;
+    if (pointers.size === 0) gesture = null;
+    else if (g && g.type === 'pinch') gesture = null;
+    if (g && g.type === 'drag' && g.moved) {
+      const boxes = lay.boxes;
+      change(m => { for (const k of m.root.children) { const b = boxes.get(k.id); if (b) k.pos = { x: Math.round(b.x), y: Math.round(b.y) }; } });
+    }
+    if (suppressClick) setTimeout(() => { suppressClick = false; }, 0);
+  }
+  function onCanvasClick(e) {
+    if (suppressClick) { e.stopPropagation(); e.preventDefault(); suppressClick = false; return; }
+    if (e.target.closest('.editing')) return;
+    const act = e.target.closest('[data-act]');
+    if (act) {
+      const host = act.closest('[data-id]');
+      const id = host && host.dataset.id;
+      if (act.dataset.act === 'add-branch') addChild(cur().root.id);
+      else if (act.dataset.act === 'add-item' && id) addChild(id);
+      else if (act.dataset.act === 'collapse' && id) change(m => { const f = findNode(m.root, id); if (f) f.node.collapsed = !f.node.collapsed; });
+      return;
+    }
+    const noteEl = e.target.closest('[data-note-id]');
+    if (noteEl) { select({ kind: 'note', id: noteEl.dataset.noteId }); return; }
+    if (e.target.closest('.map-head')) { select({ kind: 'map' }); return; }
+    if (e.target.closest('.source-line')) { select({ kind: 'source' }); return; }
+    const host = e.target.closest('.item-main, .card, .center');
+    if (!host) { select(null); return; }
+    const id = host.dataset.id;
+    const now = Date.now();
+    const onText = e.target.closest('[data-text-for]');
+    if (selected && selected.kind === 'node' && selected.id === id && lastTap.id === id && now - lastTap.t < 450 && onText) {
+      startEdit(id); lastTap = { id: null, t: 0 }; return;
+    }
+    lastTap = { id, t: now };
+    select({ kind: 'node', id });
+  }
+  function onWheel(e) {
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) zoomTo(e.clientX, e.clientY, cam().z * Math.exp(-e.deltaY * 0.01));
+    else { const c = cam(); c.x -= e.deltaX; c.y -= e.deltaY; applyCam(); }
+  }
+  let gestureZ0 = 1;
+  function onGestureStart(e) { e.preventDefault(); gestureZ0 = cam().z; }
+  function onGestureChange(e) {
+    e.preventDefault();
+    if (pointers.size >= 2) return; // iPad: řeší pointer pinch
+    zoomTo(e.clientX, e.clientY, gestureZ0 * e.scale);
+  }
+
+  // ---------------------------------------------------------------- selection & inline edit
+  function select(sel) {
+    if (editing) finishEdit(true);
+    selected = sel;
+    markSelection();
+    renderInspector();
+  }
+  function startEdit(id, isNew) {
+    const t = dom.nodes.querySelector('[data-text-for="' + CSS.escape(id) + '"]');
+    if (!t) return;
+    editing = { id, el: t, isNew: !!isNew };
+    try { t.contentEditable = 'plaintext-only'; } catch (e) { t.contentEditable = 'true'; }
+    if (t.contentEditable !== 'plaintext-only') t.contentEditable = 'true';
+    t.classList.add('editing');
+    t.focus();
+    const r = document.createRange(); r.selectNodeContents(t);
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    t.addEventListener('keydown', onEditKey);
+    t.addEventListener('blur', onEditBlur);
+  }
+  function onEditKey(e) {
+    if (e.isComposing) return;
+    e.stopPropagation(); // globální zkratky nesmí na stejnou klávesu reagovat podruhé
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const id = editing.id; finishEdit(true); afterEditEnter(id); }
+    else if (e.key === 'Tab') { e.preventDefault(); const id = editing.id; finishEdit(true); addChild(id); }
+    else if (e.key === 'Escape') { e.preventDefault(); finishEdit(false); }
+  }
+  function afterEditEnter(id) {
+    // Enter po psaní nové položky rovnou založí další na stejné úrovni (rychlé psaní seznamů).
+    if (lastFinishedNew && lastFinishedNew === id) addSibling(id);
+  }
+  let lastFinishedNew = null;
+  function onEditBlur() { if (editing) finishEdit(true); }
+  function finishEdit(save) {
+    if (!editing) return;
+    const { id, el: t, isNew } = editing;
+    editing = null;
+    t.removeEventListener('keydown', onEditKey);
+    t.removeEventListener('blur', onEditBlur);
+    t.contentEditable = 'false'; t.removeAttribute('contenteditable');
+    t.classList.remove('editing');
+    const text = (t.innerText || t.textContent || '').replace(/\u00a0/g, ' ').replace(/\n+$/, '').trim().slice(0, 2000);
+    const m = cur(); const f = m && findNode(m.root, id);
+    lastFinishedNew = null;
+    if (!f) { renderMain(); return; }
+    if (isNew && !text && f.depth > 0) {
+      // nová prázdná položka se nevytváří
+      const h = hist[m.id]; if (h && h.u.length) { h.u.pop(); }
+      f.parent.children.splice(f.index, 1); m.updated = Date.now();
+      selected = f.parent.id === m.root.id ? null : { kind: 'node', id: f.parent.id };
+      commit(); renderInspector();
+      return;
+    }
+    if (save && text !== f.node.text) {
+      change(mm => { const g = findNode(mm.root, id); if (g) g.node.text = text; }, { coalesce: isNew ? 'new:' + id : null });
+    } else if (pendingRender) renderAll();
+    else renderMain();
+    if (isNew && text) lastFinishedNew = id;
+    renderInspector();
+  }
+  function addChild(parentId) {
+    let newId = null;
+    change(m => {
+      const f = findNode(m.root, parentId); if (!f) return;
+      const n = newNode('');
+      if (f.depth === 0) n.color = nextColor(m);
+      f.node.children.push(n); f.node.collapsed = false; newId = n.id;
+    }, { coalesce: 'new:x' + Date.now() });
+    if (!newId) return;
+    selected = { kind: 'node', id: newId };
+    markSelection(); renderInspector();
+    startEdit(newId, true);
+  }
+  function addSibling(id) {
+    const m = cur(); const f = findNode(m.root, id);
+    if (!f || f.depth === 0) { addChild(m.root.id); return; }
+    let newId = null;
+    change(mm => {
+      const g = findNode(mm.root, id); if (!g) return;
+      const n = newNode('');
+      if (g.depth === 1) n.color = nextColor(mm);
+      g.parent.children.splice(g.index + 1, 0, n); newId = n.id;
+    });
+    if (!newId) return;
+    selected = { kind: 'node', id: newId };
+    markSelection(); renderInspector();
+    startEdit(newId, true);
+  }
+  function deleteNode(id) {
+    const m = cur(); const f = findNode(m.root, id);
+    if (!f || f.depth === 0) return;
+    const label = 'Smazáno' + (f.node.text ? ': „' + f.node.text.slice(0, 40) + '“' : '');
+    change(mm => { const g = findNode(mm.root, id); if (g) g.parent.children.splice(g.index, 1); });
+    selected = f.parent.id === m.root.id ? null : { kind: 'node', id: f.parent.id };
+    markSelection(); renderInspector();
+    toast(label, 'Vrátit', undo);
+  }
+  function moveNode(id, dir) {
+    change(m => {
+      const f = findNode(m.root, id); if (!f || f.depth === 0) return;
+      const j = f.index + dir; if (j < 0 || j >= f.parent.children.length) return;
+      const arr = f.parent.children; [arr[f.index], arr[j]] = [arr[j], arr[f.index]];
+    });
+    renderInspector();
+  }
+  function indentNode(id, dir) {
+    change(m => {
+      const f = findNode(m.root, id); if (!f || f.depth === 0) return;
+      if (dir > 0) {
+        if (f.index === 0) return;
+        const prev = f.parent.children[f.index - 1];
+        f.parent.children.splice(f.index, 1); prev.children.push(f.node); prev.collapsed = false;
+      } else {
+        if (f.depth < 2) return;
+        const gp = findNode(m.root, f.parent.id);
+        f.parent.children.splice(f.index, 1);
+        gp.parent.children.splice(gp.index + 1, 0, f.node);
+        if (gp.depth === 1 && !f.node.color) f.node.color = nextColor(m);
+      }
+    });
+    renderInspector();
+  }
+
+  // ---------------------------------------------------------------- inspector
+  function field(label, input) { return el('label', { class: 'field' }, el('span', { class: 'lbl', text: label }), input); }
+  function owners() {
+    const s = new Set();
+    for (const m of liveMaps()) walk(m.root, n => { if (n.owner) s.add(n.owner); });
+    return [...s].sort((a, b) => a.localeCompare(b, 'cs'));
+  }
+  function renderInspector() {
+    const p = dom.inspector;
+    const m = cur();
+    if (!selected || !m || ui.view !== 'map') { p.hidden = true; p.replaceChildren(); return; }
+    const keepScroll = p.scrollTop;
+    p.hidden = false; p.replaceChildren();
+    const head = (title) => el('div', { class: 'insp-head' }, el('h3', { text: title }), btnIcon('close', 'Zavřít', () => select(null)));
+
+    if (selected.kind === 'map') {
+      p.append(head('Mapa'),
+        field('Název', el('input', { type: 'text', value: m.title, maxlength: 300, oninput: e => change(mm => { mm.title = e.target.value; }, { coalesce: 'title' }) })),
+        field('Podtitul', el('textarea', { value: m.subtitle, maxlength: 1000, oninput: e => change(mm => { mm.subtitle = e.target.value; }, { coalesce: 'subtitle' }) })),
+        field('Zdroj nebo poznámka pod čarou', el('textarea', { value: m.source, maxlength: 1000, oninput: e => change(mm => { mm.source = e.target.value; }, { coalesce: 'source' }) })),
+        el('div', { class: 'insp-actions' },
+          el('button', { class: 'btn outline', type: 'button', onclick: () => addNote('verify') }, 'K ověření'),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => addNote('decide') }, 'K rozhodnutí'),
+          el('button', { class: 'btn outline wide', type: 'button', onclick: () => addNote('info') }, 'Přidat poznámku')),
+        el('div', { class: 'hint', text: 'Poznámky „k ověření“ a „k rozhodnutí“ se zobrazí jako pruh pod mapou.' }));
+    } else if (selected.kind === 'source') {
+      selected = { kind: 'map' }; renderInspector(); return;
+    } else if (selected.kind === 'note') {
+      const n = m.notes.find(x => x.id === selected.id);
+      if (!n) { selected = null; p.hidden = true; return; }
+      p.append(head('Poznámka k mapě'),
+        el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Typ' }), el('div', { class: 'seg' }, NOTE_KINDS.map(k =>
+          el('button', { type: 'button', class: n.kind === k.v ? 'on' : '', onclick: () => { change(mm => { const x = mm.notes.find(y => y.id === n.id); if (x) x.kind = k.v; }); renderInspector(); } }, k.label)))),
+        field('Text', el('textarea', { class: 'big', value: n.text, maxlength: 4000, oninput: e => change(mm => { const x = mm.notes.find(y => y.id === n.id); if (x) x.text = e.target.value; }, { coalesce: 'note:' + n.id }) })),
+        el('div', { class: 'insp-actions' },
+          el('button', { class: 'btn outline', type: 'button', onclick: () => moveNote(n.id, -1) }, icon('up'), 'Výš'),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => moveNote(n.id, 1) }, icon('down'), 'Níž'),
+          el('button', { class: 'btn outline danger wide', type: 'button', onclick: () => { change(mm => { mm.notes = mm.notes.filter(y => y.id !== n.id); }); select(null); } }, icon('trash'), 'Smazat poznámku')));
+    } else {
+      const f = findNode(m.root, selected.id);
+      if (!f) { selected = null; p.hidden = true; return; }
+      const n = f.node, id = n.id;
+      const set = (k, coalesce) => e => change(mm => { const g = findNode(mm.root, id); if (g) g.node[k] = e.target.value; }, { coalesce: coalesce ? k + ':' + id : null });
+      const title = f.depth === 0 ? 'Střed mapy' : f.depth === 1 ? 'Větev' : 'Položka';
+      p.append(head(title));
+      p.append(field(f.depth === 0 ? 'Hlavní téma' : 'Text', el('textarea', { value: n.text, maxlength: 2000, oninput: set('text', true) })));
+      p.append(field(f.depth === 0 ? 'Popis pod tématem' : 'Poznámka', el('textarea', { class: 'big', value: n.note, maxlength: 20000, oninput: set('note', true), placeholder: 'Podrobnosti, odkazy, souvislosti' })));
+      if (f.depth > 0) {
+        p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Stav' }), el('div', { class: 'seg' }, STATUSES.map(s =>
+          el('button', { type: 'button', class: n.status === s.v ? 'on' : '', onclick: () => { change(mm => { const g = findNode(mm.root, id); if (g) g.node.status = s.v; }); renderInspector(); } },
+            s.v ? el('i', { class: 'sdot s-' + s.v }) : null, s.label)))));
+        const dl = el('datalist', { id: 'ownersList' }, owners().map(o => el('option', { value: o })));
+        p.append(el('div', { class: 'row2' },
+          field('Odpovídá', el('input', { type: 'text', value: n.owner, maxlength: 80, list: 'ownersList', placeholder: 'Jméno', oninput: set('owner', true) })),
+          field('Termín', el('input', { type: 'date', value: n.due, onchange: set('due') }))), dl);
+        p.append(field('Priorita', el('select', { onchange: set('prio') }, PRIOS.map(x => el('option', { value: x.v, selected: n.prio === x.v, text: x.label })))));
+      }
+      if (f.depth === 1) {
+        p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Barva větve' }), el('div', { class: 'swatches' }, COLORS.map(c =>
+          el('button', { type: 'button', class: 'swatch' + ((n.color || 'slate') === c.v ? ' on' : ''), title: c.label, 'aria-label': c.label, style: { background: c.hex },
+            onclick: () => { change(mm => { const g = findNode(mm.root, id); if (g) g.node.color = c.v; }); renderInspector(); } })))));
+      }
+      const acts = el('div', { class: 'insp-actions' });
+      if (f.depth === 0) {
+        acts.append(el('button', { class: 'btn outline wide', type: 'button', onclick: () => addChild(id) }, icon('plus'), 'Přidat větev'));
+      } else {
+        acts.append(
+          el('button', { class: 'btn outline', type: 'button', onclick: () => addChild(id) }, icon('plus'), 'Podpoložka'),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => addSibling(id) }, icon('plus'), f.depth === 1 ? 'Další větev' : 'Další položka'),
+          el('button', { class: 'btn outline', type: 'button', disabled: f.index === 0, onclick: () => moveNode(id, -1) }, icon('up'), 'Výš'),
+          el('button', { class: 'btn outline', type: 'button', disabled: f.index === f.parent.children.length - 1, onclick: () => moveNode(id, 1) }, icon('down'), 'Níž'));
+        if (f.depth >= 2) acts.append(el('button', { class: 'btn outline wide', type: 'button', onclick: () => indentNode(id, -1) }, 'Posunout o úroveň výš'));
+        if (f.index > 0 && f.depth >= 1) acts.append(el('button', { class: 'btn outline wide', type: 'button', onclick: () => indentNode(id, 1) }, f.depth === 1 ? 'Vložit do předchozí větve' : 'Vložit pod předchozí'));
+        acts.append(el('button', { class: 'btn outline danger wide', type: 'button', onclick: () => deleteNode(id) }, icon('trash'), f.depth === 1 ? 'Smazat větev' : 'Smazat položku'));
+      }
+      p.append(acts);
+      p.append(el('div', { class: 'hint' },
+        el('div', null, el('kbd', { text: 'Enter' }), ' další na stejné úrovni  ', el('kbd', { text: 'Tab' }), ' podpoložka'),
+        el('div', null, el('kbd', { text: 'Mezerník' }), ' upravit text  ', el('kbd', { text: '⌫' }), ' smazat'),
+        el('div', { text: 'Na iPadu text upravíte dvojím klepnutím nebo tady v panelu.' })));
+    }
+    p.scrollTop = keepScroll;
+  }
+  function addNote(kind) {
+    let id = null;
+    change(m => { const n = { id: uid(), kind, text: '' }; m.notes.push(n); id = n.id; });
+    select({ kind: 'note', id });
+    const ta = $('#inspector textarea'); if (ta) ta.focus();
+  }
+  function moveNote(id, dir) {
+    change(m => { const i = m.notes.findIndex(n => n.id === id); const j = i + dir; if (i < 0 || j < 0 || j >= m.notes.length) return; [m.notes[i], m.notes[j]] = [m.notes[j], m.notes[i]]; });
+  }
+
+  // ---------------------------------------------------------------- tasks view
+  function renderTasks() {
+    const v = dom.tasksView; v.replaceChildren();
+    const f = Object.assign({ scope: 'all', status: 'open', owner: '', q: '', only: 'tasks', kpi: '' }, ui.taskFilter);
+    const today = todayStr(), week = addDays(today, 7);
+    const rows = [];
+    for (const m of liveMaps()) {
+      if (f.scope === 'current' && m.id !== ui.currentId) continue;
+      walk(m.root, (n, depth, parent) => {
+        if (depth === 0) return;
+        rows.push({ m, n, depth, path: pathOf(m, n.id) });
+      });
+    }
+    const all = rows.filter(r => isTask(r.n));
+    const kOpen = all.filter(r => r.n.status !== 'done').length;
+    const kLate = all.filter(r => isLate(r.n, today)).length;
+    const kWeek = all.filter(r => r.n.due && r.n.status !== 'done' && r.n.due >= today && r.n.due <= week).length;
+    const kDone = all.filter(r => r.n.status === 'done').length;
+    const setF = patch => { ui.taskFilter = Object.assign({}, f, patch); saveUi(); renderTasks(); };
+    const kpi = (k, n, l, cls) => el('button', { type: 'button', class: 'kpi' + (cls ? ' ' + cls : '') + (f.kpi === k ? ' on' : ''), onclick: () => setF({ kpi: f.kpi === k ? '' : k }) },
+      el('div', { class: 'n', text: String(n) }), el('div', { class: 'l', text: l }));
+    v.append(el('div', { class: 'kpis' },
+      kpi('open', kOpen, 'Otevřené úkoly'), kpi('late', kLate, 'Po termínu', kLate ? 'late' : ''), kpi('week', kWeek, 'Termín do 7 dnů'), kpi('done', kDone, 'Hotovo')));
+
+    const ownerList = owners();
+    v.append(el('div', { class: 'filters' },
+      el('input', { type: 'search', placeholder: 'Hledat v úkolech', value: f.q, oninput: e => { ui.taskFilter = Object.assign({}, f, { q: e.target.value }); saveUiSoon(); renderTaskTable(); } }),
+      sel([['all', 'Všechny mapy'], ['current', 'Jen otevřená mapa']], f.scope, x => setF({ scope: x })),
+      sel([['open', 'Neuzavřené'], ['all', 'Všechny stavy']].concat(STATUSES.filter(s => s.v).map(s => [s.v, s.label])), f.status, x => setF({ status: x })),
+      sel([['', 'Kdokoli']].concat(ownerList.map(o => [o, o])), f.owner, x => setF({ owner: x })),
+      sel([['tasks', 'Jen úkoly (stav, osoba nebo termín)'], ['all', 'Všechny položky map']], f.only, x => setF({ only: x }))));
+    const tableHost = el('div');
+    v.append(tableHost);
+    function renderTaskTable() {
+      const ff = Object.assign({}, f, ui.taskFilter);
+      const q = (ff.q || '').trim().toLowerCase();
+      let list = (ff.only === 'all' ? rows : all).filter(r => {
+        const n = r.n;
+        if (ff.status === 'open' && n.status === 'done') return false;
+        if (ff.status !== 'open' && ff.status !== 'all' && n.status !== ff.status) return false;
+        if (ff.owner && n.owner !== ff.owner) return false;
+        if (ff.kpi === 'open' && n.status === 'done') return false;
+        if (ff.kpi === 'late' && !isLate(n, today)) return false;
+        if (ff.kpi === 'week' && !(n.due && n.status !== 'done' && n.due >= today && n.due <= week)) return false;
+        if (ff.kpi === 'done' && n.status !== 'done') return false;
+        if (q && !(n.text + ' ' + n.note + ' ' + n.owner + ' ' + r.path.join(' ')).toLowerCase().includes(q)) return false;
+        return true;
+      });
+      list.sort((a, b) => (a.n.due || '9999') < (b.n.due || '9999') ? -1 : (a.n.due || '9999') > (b.n.due || '9999') ? 1 : PRIO_RANK[a.n.prio] - PRIO_RANK[b.n.prio]);
+      tableHost.replaceChildren();
+      if (!list.length) {
+        tableHost.append(el('div', { class: 't-empty', text: all.length ? 'Žádné úkoly neodpovídají filtru.' : 'Zatím tu nejsou žádné úkoly. Položka se stane úkolem, jakmile jí v mapě nastavíte stav, odpovědnou osobu nebo termín.' }));
+        return;
+      }
+      const tb = el('tbody');
+      for (const r of list) {
+        const n = r.n, mid = r.m.id, id = n.id;
+        const upd = (k, val) => { change(mm => { const g = findNode(mm.root, id); if (g) g.node[k] = val; }, { noRender: true }, mid); renderTasks(); };
+        tb.append(el('tr', { class: n.status === 'done' ? 'done' : '' },
+          el('td', null, el('div', { class: 't-text', text: n.text || 'Bez textu', onclick: () => openMap(mid, id) }), el('div', { class: 't-path', text: r.path.join(' › ') })),
+          el('td', null, el('select', { onchange: e => upd('status', e.target.value) }, STATUSES.map(s => el('option', { value: s.v, selected: n.status === s.v, text: s.label })))),
+          el('td', null, el('input', { type: 'text', value: n.owner, list: 'ownersAll', maxlength: 80, placeholder: '—', onchange: e => upd('owner', e.target.value.trim()) })),
+          el('td', { class: isLate(n, today) ? 'late' : '' }, el('input', { type: 'date', value: n.due, onchange: e => upd('due', DATE_RE.test(e.target.value) ? e.target.value : '') })),
+          el('td', null, el('select', { onchange: e => upd('prio', e.target.value) }, PRIOS.map(p => el('option', { value: p.v, selected: n.prio === p.v, text: p.label }))))));
+      }
+      tableHost.append(el('datalist', { id: 'ownersAll' }, ownerList.map(o => el('option', { value: o }))),
+        el('table', { class: 'tasks' },
+          el('thead', null, el('tr', null, el('th', { text: 'Úkol', style: { width: '44%' } }), el('th', { text: 'Stav' }), el('th', { text: 'Odpovídá' }), el('th', { text: 'Termín' }), el('th', { text: 'Priorita' }))),
+          tb));
+    }
+    renderTaskTable();
+  }
+  function sel(opts, value, onChange) {
+    return el('select', { onchange: e => onChange(e.target.value) }, opts.map(([v, l]) => el('option', { value: v, selected: v === value, text: l })));
+  }
+  function pathOf(m, id) {
+    const out = [m.title || m.root.text || 'Mapa'];
+    const stack = [];
+    (function rec(n) {
+      if (n.id === id) return true;
+      for (const c of n.children) { stack.push(c.text || '…'); if (rec(c)) return true; stack.pop(); }
+      return false;
+    })(m.root);
+    stack.pop();
+    return out.concat(stack);
+  }
+
+  // ---------------------------------------------------------------- menus, dialogs, toast
+  let openMenuEl = null;
+  function closeMenu() { if (openMenuEl) { openMenuEl.remove(); openMenuEl = null; } }
+  function openMenu(anchor, items) {
+    closeMenu();
+    const menu = el('div', { class: 'menu', role: 'menu' }, items.map(it => it === '-' ? el('hr') :
+      el('button', { type: 'button', class: it.danger ? 'danger' : '', onclick: () => { closeMenu(); it.fn(); } }, it.icon ? icon(it.icon) : null, it.label)));
+    document.body.append(menu);
+    const r = anchor.getBoundingClientRect();
+    const mw = menu.offsetWidth;
+    menu.style.top = (r.bottom + 6) + 'px';
+    menu.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw)) + 'px';
+    openMenuEl = menu;
+    setTimeout(() => document.addEventListener('pointerdown', function h(e) { if (!menu.contains(e.target)) { closeMenu(); } document.removeEventListener('pointerdown', h, true); }, true), 0);
+  }
+  function openMapMenu(anchor) {
+    const m = cur(); if (!m) return;
+    openMenu(anchor, [
+      { label: 'Upravit název a podtitul', icon: 'notes', fn: () => select({ kind: 'map' }) },
+      { label: 'Přidat poznámku k ověření', icon: 'plus', fn: () => addNote('verify') },
+      '-',
+      { label: 'Uložit jako PDF', icon: 'file', fn: exportPdf },
+      { label: 'Stáhnout jako Markdown', icon: 'download', fn: () => exportMarkdown([m]) },
+      { label: 'Duplikovat mapu', icon: 'copy', fn: duplicateMap },
+      '-',
+      { label: 'Přesunout do koše', icon: 'trash', danger: true, fn: trashMap },
+    ]);
+  }
+  function openDialog(title, body, actions) {
+    const close = () => { modal.remove(); document.removeEventListener('keydown', onKey); };
+    const onKey = e => { if (e.key === 'Escape') close(); };
+    const modal = el('div', { class: 'modal', onclick: e => { if (e.target === modal) close(); } },
+      el('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true' },
+        el('h2', { text: title }), body,
+        el('div', { class: 'dialog-actions' }, (actions || [{ label: 'Hotovo', primary: true }]).map(a =>
+          el('button', { type: 'button', class: 'btn ' + (a.primary ? 'primary' : a.danger ? 'outline danger' : 'outline'), onclick: () => { if (a.fn && a.fn() === false) return; close(); } }, a.label)))));
+    document.body.append(modal);
+    document.addEventListener('keydown', onKey);
+    return close;
+  }
+  function toast(text, actLabel, actFn) {
+    const t = el('div', { class: 'toast' }, el('span', { text }), actLabel ? el('button', { type: 'button', text: actLabel, onclick: () => { actFn(); t.remove(); } }) : null);
+    dom.toast.append(t);
+    setTimeout(() => t.remove(), actLabel ? 6000 : 3200);
+  }
+
+  function duplicateMap() {
+    const m = cur(); if (!m) return;
+    const copy = normMap(JSON.parse(JSON.stringify(Object.assign({}, m, { id: uid() }))));
+    walk(copy.root, n => { n.id = uid(); });
+    copy.title = (m.title || 'Mapa') + ' (kopie)'; copy.created = copy.updated = Date.now();
+    ws.maps[copy.id] = copy; ws.order.splice(ws.order.indexOf(m.id) + 1, 0, copy.id);
+    ui.currentId = copy.id; selected = null; commit({ noRender: true }); saveUi(); renderAll();
+    toast('Mapa zkopírována.');
+  }
+  function trashMap() {
+    const m = cur(); if (!m) return;
+    m.deleted = Date.now(); m.updated = Date.now();
+    const id = m.id;
+    ui.currentId = (liveMaps()[0] || {}).id || null; selected = null;
+    commit({ noRender: true }); saveUi(); renderAll();
+    toast('Mapa je v koši.', 'Vrátit', () => restoreMap(id));
+  }
+  function restoreMap(id) {
+    const m = ws.maps[id]; if (!m || m.purged) return;
+    m.deleted = 0; m.updated = Date.now();
+    ui.currentId = id; commit({ noRender: true }); saveUi(); renderAll();
+  }
+  function openTrash() {
+    const del = ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && m.deleted);
+    const body = el('div');
+    const fill = () => {
+      body.replaceChildren();
+      const items = ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && m.deleted);
+      if (!items.length) { body.append(el('p', { class: 'muted', text: 'Koš je prázdný.' })); return; }
+      for (const m of items) {
+        body.append(el('div', { class: 'trash-row' },
+          el('span', { class: 't', text: m.title || m.root.text || 'Bez názvu' }),
+          el('span', { class: 'muted', text: fmtWhen(m.deleted) }),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => { restoreMap(m.id); fill(); } }, 'Obnovit'),
+          el('button', { class: 'btn outline danger', type: 'button', onclick: () => {
+            if (!confirm('Smazat mapu „' + (m.title || 'Bez názvu') + '“ natrvalo? Tuto akci nelze vrátit.')) return;
+            ws.maps[m.id] = { id: m.id, purged: true, updated: Date.now() };
+            commit({ noRender: true }); fill();
+          } }, 'Smazat natrvalo')));
+      }
+    };
+    fill();
+    openDialog('Koš', el('div', null, el('p', { class: 'muted', text: del.length ? 'Mapy v koši můžete obnovit, nebo smazat natrvalo.' : '' }), body));
+  }
+  function shareUrl() { return location.origin + location.pathname + '?k=' + encodeURIComponent(key); }
+  function openLinkDialog() {
+    const url = shareUrl();
+    const input = el('input', { type: 'text', value: url, readonly: true, onfocus: e => e.target.select() });
+    const joinInput = el('input', { type: 'text', placeholder: 'Vložte odkaz z druhého zařízení' });
+    const body = el('div', null,
+      el('p', { text: 'Tento soukromý odkaz otevře vaše mapy na dalším zařízení. Kdo ho zná, může mapy číst i upravovat, proto ho posílejte jen sobě, například přes AirDrop.' }),
+      el('div', { class: 'copy-row' }, input,
+        el('button', { class: 'btn outline', type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(url); toast('Odkaz zkopírován.'); } catch (e) { input.select(); document.execCommand('copy'); toast('Odkaz zkopírován.'); } } }, icon('copy'), 'Kopírovat'),
+        navigator.share ? el('button', { class: 'btn outline', type: 'button', onclick: () => navigator.share({ title: 'Mapy', url }).catch(() => {}) }, icon('share'), 'Sdílet') : null),
+      el('p', { class: 'muted', text: 'Na iPadu: otevřete odkaz v Safari, klepněte na Sdílet a zvolte Přidat na plochu.' }),
+      el('p', { class: 'muted', text: 'Na Macu: v Safari zvolte Soubor a Přidat do Docku.' }),
+      el('p', { style: { marginTop: '18px' }, text: 'Máte už mapy na jiném zařízení? Vložte jeho odkaz. Mapy z tohoto zařízení se k nim přidají.' }),
+      el('div', { class: 'copy-row' }, joinInput,
+        el('button', { class: 'btn primary', type: 'button', onclick: () => {
+          let k = null;
+          try { k = new URL(joinInput.value.trim()).searchParams.get('k'); } catch (e) { k = joinInput.value.trim(); }
+          if (!k || !KEY_RE.test(k)) { toast('Odkaz nevypadá správně.'); return; }
+          if (k === key) { toast('To je odkaz tohoto zařízení.'); return; }
+          location.href = location.pathname + '?k=' + encodeURIComponent(k);
+        } }, 'Připojit')));
+    openDialog('Propojit iPad a Mac', body);
+  }
+  function openBackup() {
+    const file = el('input', { type: 'file', accept: 'application/json,.json', hidden: true, onchange: async e => {
+      const f = e.target.files[0]; if (!f) return;
+      if (f.size > 8e6) { toast('Soubor je příliš velký.'); return; }
+      try {
+        const data = normWs(JSON.parse(await f.text()));
+        const n = Object.keys(data.maps).length;
+        if (!n) { toast('V souboru nejsou žádné mapy.'); return; }
+        for (const id of Object.keys(data.maps)) data.maps[id].updated = Date.now();
+        ws = mergeWs(ws, data);
+        if (!cur()) ui.currentId = (liveMaps()[0] || {}).id || null;
+        commit({ noRender: true }); renderAll();
+        toast('Nahráno map: ' + n + '.');
+      } catch (err) { toast('Soubor se nepodařilo načíst.'); }
+    } });
+    openDialog('Záloha a import', el('div', null,
+      el('p', { text: 'Mapy se ukládají automaticky. Zálohu se hodí občas stáhnout pro jistotu.' }),
+      el('div', { style: { display: 'grid', gap: '8px', marginTop: '12px' } },
+        el('button', { class: 'btn outline', type: 'button', onclick: () => download('mapy-zaloha-' + todayStr() + '.json', JSON.stringify(ws, null, 1), 'application/json') }, icon('download'), 'Stáhnout zálohu všech map'),
+        el('button', { class: 'btn outline', type: 'button', onclick: () => exportMarkdown(liveMaps()) }, icon('download'), 'Stáhnout všechny mapy jako Markdown'),
+        el('button', { class: 'btn outline', type: 'button', onclick: () => file.click() }, icon('upload'), 'Nahrát zálohu ze souboru'), file)));
+  }
+  async function download(name, text, type) {
+    const blob = new Blob([text], { type: type + ';charset=utf-8' });
+    try {
+      const f = new File([blob], name, { type });
+      if (navigator.canShare && navigator.canShare({ files: [f] }) && /iPad|iPhone|Macintosh/.test(navigator.userAgent) && 'ontouchend' in document) {
+        await navigator.share({ files: [f], title: name }); return;
+      }
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+    const a = el('a', { href: URL.createObjectURL(blob), download: name });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+  function mapToMarkdown(m) {
+    const lines = ['# ' + (m.title || m.root.text || 'Mapa')];
+    if (m.subtitle) lines.push('', m.subtitle);
+    lines.push('', '**' + (m.root.text || 'Hlavní téma') + '**');
+    if (m.root.note) lines.push('', m.root.note);
+    const metaTxt = n => {
+      const p = [];
+      if (n.status) p.push(STATUS_LABEL[n.status]);
+      if (n.owner) p.push(n.owner);
+      if (n.due) p.push('do ' + fmtDate(n.due));
+      if (n.prio) p.push('priorita ' + PRIO_LABEL[n.prio].toLowerCase());
+      return p.length ? ' _(' + p.join(', ') + ')_' : '';
+    };
+    for (const b of m.root.children) {
+      lines.push('', '## ' + (b.text || 'Větev') + metaTxt(b));
+      if (b.note) lines.push('', b.note);
+      lines.push('');
+      (function rec(list, d) {
+        for (const n of list) {
+          lines.push('  '.repeat(d) + '- ' + (n.status === 'done' ? '[x] ' : n.status ? '[ ] ' : '') + (n.text || '…') + metaTxt(n));
+          if (n.note) lines.push('  '.repeat(d + 1) + n.note.replace(/\n/g, '\n' + '  '.repeat(d + 1)));
+          rec(n.children, d + 1);
+        }
+      })(b.children, 0);
+    }
+    if (m.notes.length) { lines.push(''); for (const n of m.notes) lines.push('> **' + NOTE_LABEL[n.kind] + ':** ' + n.text); }
+    if (m.source) lines.push('', '_' + m.source + '_');
+    return lines.join('\n');
+  }
+  function exportMarkdown(maps) {
+    if (!maps.length) return;
+    const name = maps.length === 1 ? safeName(maps[0].title || 'mapa') + '.md' : 'mapy-' + todayStr() + '.md';
+    download(name, maps.map(mapToMarkdown).join('\n\n---\n\n') + '\n', 'text/markdown');
+  }
+  function safeName(s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'mapa'; }
+  function exportPdf() {
+    if (!lay) return;
+    if (editing) finishEdit(true);
+    const prevSel = selected; selected = null; markSelection();
+    const W = 1047, H = 718; // A4 na šířku minus okraje, v CSS px
+    const b = lay.bbox; const w = b.maxX - b.minX, h = b.maxY - b.minY;
+    const z = Math.min(W / w, H / h, 1.4);
+    const saved = dom.world.style.transform;
+    dom.world.style.transform = 'translate(' + ((W - w * z) / 2 - b.minX * z) + 'px,' + ((H - h * z) / 2 - b.minY * z) + 'px) scale(' + z + ')';
+    const restore = () => { dom.world.style.transform = saved; selected = prevSel; markSelection(); window.removeEventListener('afterprint', restore); };
+    window.addEventListener('afterprint', restore);
+    setTimeout(() => { window.print(); setTimeout(restore, 1500); }, 60);
+  }
+
+  // ---------------------------------------------------------------- sidebar (narrow screens)
+  function openSidebar() { $('#app').classList.add('side-open'); $('#scrim').hidden = false; }
+  function closeSidebar() { $('#app').classList.remove('side-open'); $('#scrim').hidden = true; }
+
+  // ---------------------------------------------------------------- keyboard
+  function onKey(e) {
+    const t = e.target;
+    const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+    if (document.querySelector('.modal')) return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (typing) return;
+    if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+    if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+    if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); zoomBy(1.2); return; }
+    if (mod && e.key === '-') { e.preventDefault(); zoomBy(1 / 1.2); return; }
+    if (mod && e.key === '0') { e.preventDefault(); fitView(); return; }
+    if (mod && e.key.toLowerCase() === 'p' && ui.view === 'map') { e.preventDefault(); exportPdf(); return; }
+    if (ui.view !== 'map' || !cur()) return;
+    if (e.key === 'Escape') { select(null); return; }
+    if (!selected || selected.kind !== 'node') return;
+    const m = cur(); const f = findNode(m.root, selected.id); if (!f) return;
+    if (e.key === 'Tab') { e.preventDefault(); if (e.shiftKey) indentNode(f.node.id, -1); else addChild(f.node.id); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (f.depth === 0) addChild(f.node.id); else addSibling(f.node.id); }
+    else if (e.key === ' ' || e.key === 'F2') { e.preventDefault(); startEdit(f.node.id); }
+    else if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); deleteNode(f.node.id); }
+    else if (e.key === 'ArrowUp' && e.altKey) { e.preventDefault(); moveNode(f.node.id, -1); }
+    else if (e.key === 'ArrowDown' && e.altKey) { e.preventDefault(); moveNode(f.node.id, 1); }
+    else if (e.key.startsWith('Arrow')) { e.preventDefault(); navigate(f, e.key); }
+  }
+  function navigate(f, k) {
+    const m = cur(); let target = null;
+    if (k === 'ArrowUp' && f.depth > 0) target = f.index > 0 ? f.parent.children[f.index - 1] : (f.depth > 1 ? f.parent : null);
+    else if (k === 'ArrowDown' && f.depth > 0) target = f.node.children.length && !f.node.collapsed && f.depth > 0 ? f.node.children[0] : f.parent.children[f.index + 1];
+    else if (k === 'ArrowLeft' || k === 'ArrowRight') {
+      if (f.depth === 0) target = m.root.children[k === 'ArrowLeft' ? 0 : Math.ceil(m.root.children.length / 2)] || m.root.children[0];
+      else if (f.depth === 1 && lay) {
+        const b = lay.boxes.get(f.node.id); const goingOut = (k === 'ArrowLeft') === (b.x + b.w / 2 < 0);
+        target = goingOut ? f.node.children[0] : m.root;
+      } else if (f.depth > 1) target = k === 'ArrowRight' ? f.node.children[0] : f.parent;
+    }
+    if (target) { select({ kind: 'node', id: target.id }); }
+  }
+
+  // ---------------------------------------------------------------- boot
+  function boot() {
+    dom.mapList = $('#mapList'); dom.search = $('#mapSearch'); dom.mapView = $('#mapView'); dom.tasksView = $('#tasksView');
+    dom.viewport = $('#viewport'); dom.world = $('#world'); dom.nodes = $('#nodes'); dom.links = $('#links');
+    dom.empty = $('#emptyState'); dom.inspector = $('#inspector'); dom.tools = $('#mapTools'); dom.titleBar = $('#titleBar'); dom.toast = $('#toast');
+
+    $('#menuBtn').append(icon('menu'));
+    $('#menuBtn').addEventListener('click', openSidebar);
+    $('#scrim').addEventListener('click', closeSidebar);
+    $('#newMapBtn').addEventListener('click', () => { closeSidebar(); const close = openDialog('Nová mapa', templateGrid(() => close()), [{ label: 'Zrušit' }]); });
+    $('#linkBtn').addEventListener('click', () => { closeSidebar(); openLinkDialog(); });
+    $('#backupBtn').addEventListener('click', () => { closeSidebar(); openBackup(); });
+    $('#trashBtn').addEventListener('click', () => { closeSidebar(); openTrash(); });
+    dom.search.addEventListener('input', renderSidebar);
+    for (const t of document.querySelectorAll('.tab')) t.addEventListener('click', () => {
+      if (editing) finishEdit(true);
+      ui.view = t.dataset.view; saveUi(); renderMain(); renderInspector(); updateToolbar();
+    });
+
+    dom.viewport.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    dom.viewport.addEventListener('click', onCanvasClick);
+    dom.viewport.addEventListener('wheel', onWheel, { passive: false });
+    dom.viewport.addEventListener('gesturestart', onGestureStart);
+    dom.viewport.addEventListener('gesturechange', onGestureChange);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', () => { if (lay && cam().z) applyCam(); });
+
+    window.addEventListener('online', () => { if (meta.dirty) push(); else pull(); });
+    window.addEventListener('offline', () => setSync('err', 'Offline, uloženo v zařízení'));
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pull(); });
+    window.addEventListener('focus', pull);
+    setInterval(() => { if (document.visibilityState === 'visible' && !sync.pushing) pull(); }, 20000);
+    window.addEventListener('storage', e => { if (e.key === LS.ws) { ws = normWs(loadJSON(LS.ws, null)); meta = Object.assign({ rev: 0, dirty: false }, loadJSON(LS.meta, {})); renderAllSafe(); } });
+
+    if (!cur()) ui.currentId = (liveMaps()[0] || {}).id || null;
+    for (const id of Object.keys(ui.cams)) if (ui.cams[id]) ui.cams[id].fresh = true; // po spuštění vždy celá mapa
+    renderAll();
+    setSync('busy', 'Načítám');
+    pull();
+
+    if ('serviceWorker' in navigator && location.protocol === 'https:') {
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+})();

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://iadpsfuyecirawrjfrfo.supabase.co; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>Mapy</title>
+<meta name="description" content="Myšlenkové mapy pro řízení projektů, úkolů a rozhodnutí.">
+<meta name="theme-color" content="#ffffff">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Mapy">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand"><span class="brand-mark"></span>Mapy</div>
+    <button id="newMapBtn" class="btn primary block" type="button">Nová mapa</button>
+    <input id="mapSearch" class="side-search" type="search" placeholder="Hledat mapy" autocomplete="off">
+    <nav id="mapList"></nav>
+    <div class="side-foot">
+      <button id="linkBtn" class="link" type="button">Propojit iPad a Mac</button>
+      <button id="backupBtn" class="link" type="button">Záloha a import</button>
+      <button id="trashBtn" class="link" type="button">Koš</button>
+      <div id="syncStatus"><span class="dot"></span><span class="txt">Načítám</span></div>
+    </div>
+  </aside>
+  <div id="scrim" hidden></div>
+  <div id="main">
+    <header id="topbar">
+      <button id="menuBtn" class="icon-btn" type="button" aria-label="Seznam map"></button>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-view="map" type="button">Mapa</button>
+        <button class="tab" data-view="tasks" type="button">Úkoly</button>
+      </div>
+      <div class="map-title-bar" id="titleBar"></div>
+      <div class="spacer"></div>
+      <div class="tool-group" id="mapTools"></div>
+    </header>
+    <section id="mapView">
+      <div id="viewport"><div id="world"><svg id="links" xmlns="http://www.w3.org/2000/svg"></svg><div id="nodes"></div></div></div>
+      <div id="emptyState" class="empty" hidden></div>
+    </section>
+    <section id="tasksView" hidden></section>
+  </div>
+  <aside id="inspector" hidden></aside>
+</div>
+<div id="toast"></div>
+</body>
+</html>
