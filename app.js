@@ -206,6 +206,12 @@
         kind: NOTE_LABEL[n.kind] ? n.kind : 'info',
         text: str(n.text, 4000),
       })),
+      docs: (Array.isArray(m.docs) ? m.docs : []).slice(0, 40).filter(d => d && typeof d === 'object').map(d => ({
+        id: ID_RE.test(d.id) ? d.id : uid(),
+        title: str(d.title, 200),
+        text: str(d.text, 200000),
+        updated: num(d.updated),
+      })),
       created: num(m.created) || Date.now(),
       updated: num(m.updated),
       deleted: num(m.deleted),
@@ -351,7 +357,7 @@
 
   // Po změně datového formátu (nová pole) si zařízení data znovu stáhne ze serveru,
   // aby starší verze aplikace nepřepsala pole, která ještě neznala.
-  const DATA_V = 4;
+  const DATA_V = 5;
   if (meta.dv !== DATA_V) { if (!meta.dirty) meta.rev = 0; meta.dv = DATA_V; }
 
   function liveMaps() { return ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && !m.deleted); }
@@ -516,13 +522,13 @@
   }
   function renderMain() {
     for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.view === ui.view);
-    if (!['map', 'tasks', 'route'].includes(ui.view)) ui.view = 'map';
+    if (!['map', 'tasks', 'route', 'docs'].includes(ui.view)) ui.view = 'map';
     const isMap = ui.view === 'map';
-    dom.mapView.hidden = !isMap; dom.tasksView.hidden = ui.view !== 'tasks'; dom.routeView.hidden = ui.view !== 'route';
+    dom.mapView.hidden = !isMap; dom.tasksView.hidden = ui.view !== 'tasks'; dom.routeView.hidden = ui.view !== 'route'; dom.docsView.hidden = ui.view !== 'docs';
     const m = cur();
     dom.titleBar.textContent = ui.view !== 'tasks' && m ? (m.title || m.root.text || '') : '';
     if (ui.view !== 'route' && rv.map) { rv.map.remove(); rv.map = null; rv.seq++; }
-    if (isMap) renderMap(); else if (ui.view === 'tasks') renderTasks(); else renderRoute();
+    if (isMap) renderMap(); else if (ui.view === 'tasks') renderTasks(); else if (ui.view === 'docs') renderDocs(); else renderRoute();
   }
   function updateToolbar() {
     const tools = dom.tools; tools.replaceChildren();
@@ -1378,6 +1384,154 @@
     return box;
   }
 
+  // ---------------------------------------------------------------- podklady (dokumenty u mapy)
+  const dv = { editing: false };
+  function docsOf(m) { return Array.isArray(m.docs) ? m.docs : []; }
+  // Bezpečné vykreslení jednoduchého Markdownu: jen DOM uzly a textContent, žádné innerHTML.
+  function mdInline(text) {
+    const out = [];
+    const re = /\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?"“”])/g;
+    let last = 0, mt;
+    while ((mt = re.exec(text))) {
+      if (mt.index > last) out.push(text.slice(last, mt.index));
+      if (mt[1] != null) out.push(el('strong', { text: mt[1] }));
+      else {
+        const href = mt[3] || mt[4];
+        out.push(el('a', { href, target: '_blank', rel: 'noopener noreferrer', text: mt[2] || href }));
+      }
+      last = re.lastIndex;
+    }
+    if (last < text.length) out.push(text.slice(last));
+    return out;
+  }
+  function mdRender(src) {
+    const root = el('div', { class: 'doc-body' });
+    const lines = String(src || '').replace(/\r\n?/g, '\n').split('\n');
+    let list = null, para = [];
+    const flush = () => {
+      if (para.length) { root.append(el('p', null, mdInline(para.join(' ')))); para = []; }
+    };
+    for (const raw of lines) {
+      const line = raw.replace(/\s+$/, '');
+      let mt;
+      if (!line.trim()) { flush(); list = null; continue; }
+      if ((mt = line.match(/^(#{1,3})\s+(.*)$/))) {
+        flush(); list = null;
+        root.append(el('h' + (mt[1].length + 1), null, mdInline(mt[2])));
+      } else if ((mt = line.match(/^>\s?(.*)$/))) {
+        flush(); list = null;
+        root.append(el('blockquote', null, mdInline(mt[1])));
+      } else if ((mt = line.match(/^\s*[-*•]\s+(.*)$/))) {
+        flush();
+        if (!list) { list = el('ul'); root.append(list); }
+        list.append(el('li', null, mdInline(mt[1])));
+      } else if (/_{4,}/.test(line)) {
+        flush(); list = null;
+        root.append(el('p', { class: 'fill' }, mdInline(line.replace(/_{4,}/g, '\u2003'.repeat(3)).trim()), el('span', { class: 'fill-line' })));
+      } else {
+        list = null; para.push(line.trim());
+      }
+    }
+    flush();
+    return root;
+  }
+  function addDoc(title, text) {
+    const m = cur(); if (!m) return;
+    if (docsOf(m).length >= 40) { toast('U jedné mapy může být nejvýš 40 podkladů.'); return; }
+    const d = { id: uid(), title: str(title, 200), text: str(text, 200000), updated: Date.now() };
+    ui.docId = d.id; dv.editing = !text; saveUi();
+    change(mm => { mm.docs = docsOf(mm).concat([d]); });
+  }
+  function importDocFiles(files) {
+    const list = Array.from(files || []).slice(0, 10);
+    let chain = Promise.resolve();
+    for (const f of list) {
+      chain = chain.then(() => {
+        if (f.size > 400000) { toast('Soubor „' + f.name + '“ je moc velký (nejvýš 400 kB textu).'); return; }
+        if (!/\.(txt|md|markdown|text)$/i.test(f.name) && !/^text\//.test(f.type)) { toast('Umím načíst textové soubory (.txt, .md). U Wordu nebo PDF text zkopírujte a vložte.'); return; }
+        return f.text().then(t => {
+          const lines = t.replace(/\r\n?/g, '\n').split('\n');
+          // První řádek souboru je často název – použije se jako titulek a z textu se vynechá.
+          const first = (lines[0] || '').replace(/^#+\s*/, '').trim();
+          const useFirst = first && first.length <= 120;
+          addDoc(useFirst ? first : f.name.replace(/\.[^.]+$/, ''), (useFirst ? lines.slice(1) : lines).join('\n').replace(/^\n+/, ''));
+          dv.editing = false; renderMain();
+        });
+      });
+    }
+    chain.then(() => { if (list.length) toast(list.length === 1 ? 'Podklad je vložený.' : 'Podklady jsou vložené.'); });
+  }
+  function renderDocs() {
+    const v = dom.docsView;
+    const m = cur();
+    if (!m) { v.replaceChildren(el('div', { class: 't-empty', style: { padding: '24px' }, text: 'Nejdřív vyberte mapu vlevo.' })); return; }
+    // Při psaní se pohled nepřekresluje (synchronizace by jinak vzala kurzor).
+    const ae = document.activeElement;
+    if (dv.editing && ae && v.contains(ae) && ae.matches('.doc-text-in, .doc-title-in') && v.dataset.map === m.id) return;
+    v.dataset.map = m.id;
+    const docs = docsOf(m);
+    let d = docs.find(x => x.id === ui.docId) || docs[0] || null;
+    if (!d) dv.editing = false;
+    const fileIn = el('input', { type: 'file', accept: '.txt,.md,.markdown,text/plain,text/markdown', multiple: true, hidden: true,
+      onchange: e => { importDocFiles(e.target.files); e.target.value = ''; } });
+    const side = el('div', { class: 'docs-side' },
+      el('h2', { class: 'route-title', text: 'Podklady' }),
+      el('div', { class: 'route-stats', text: m.title || '' }),
+      el('div', { class: 'docs-acts' },
+        el('button', { class: 'btn primary', type: 'button', onclick: () => addDoc('', '') }, 'Vložit text'),
+        el('button', { class: 'btn outline', type: 'button', onclick: () => fileIn.click() }, 'Nahrát soubor'), fileIn));
+    const ul = el('ul', { class: 'doc-list' });
+    for (const x of docs) {
+      ul.append(el('li', { class: 'doc-item' + (d && x.id === d.id ? ' on' : ''), onclick: () => { ui.docId = x.id; dv.editing = false; saveUi(); renderDocs(); } },
+        icon('file'), el('span', { text: x.title || 'Bez názvu' })));
+    }
+    side.append(ul);
+    if (!docs.length) side.append(el('p', { class: 'route-help', text: 'Sem patří texty k mapě: scénář, pracovní list, zadání, zápis. Text vložte, nebo nahrajte soubor .txt či .md. Nadpisy (##), tučné písmo (**) a odkazy se zobrazí hezky.' }));
+    side.addEventListener('dragover', e => { e.preventDefault(); });
+    side.addEventListener('drop', e => { e.preventDefault(); importDocFiles(e.dataTransfer.files); });
+
+    const main = el('div', { class: 'docs-main' });
+    if (d) {
+      const docId = d.id;
+      const upd = (fn, key) => change(mm => { const x = docsOf(mm).find(y => y.id === docId); if (x) { fn(x); x.updated = Date.now(); } }, { coalesce: key + docId, noRender: true });
+      const bar = el('div', { class: 'doc-bar' });
+      if (dv.editing) {
+        bar.append(el('button', { class: 'btn primary', type: 'button', onclick: () => {
+          dv.editing = false;
+          const x = docsOf(m).find(y => y.id === docId);
+          const first = x && !x.title.trim() && (x.text.split('\n').find(l => l.trim()) || '').replace(/^[#>*\-\s]+/, '').replace(/\*\*/g, '').trim();
+          if (first) change(mm => { const y = docsOf(mm).find(z => z.id === docId); if (y) y.title = first.slice(0, 120); }); else renderDocs();
+        } }, 'Hotovo'));
+        main.append(bar,
+          el('input', { class: 'doc-title-in', type: 'text', value: d.title, maxlength: 200, placeholder: 'Název podkladu', oninput: e => upd(x => { x.title = e.target.value; }, 'dt') }),
+          el('textarea', { class: 'doc-text-in', value: d.text, maxlength: 200000, placeholder: 'Sem vložte nebo napište text…\n\n## Nadpis\n**tučně**\n- odrážka\n> citace', oninput: e => upd(x => { x.text = e.target.value; }, 'dx') }));
+      } else {
+        bar.append(
+          el('button', { class: 'btn outline', type: 'button', onclick: () => { dv.editing = true; renderDocs(); const t = v.querySelector('.doc-text-in'); if (t) t.focus(); } }, 'Upravit'),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => {
+            const txt = d.title + '\n\n' + d.text;
+            (navigator.clipboard ? navigator.clipboard.writeText(txt) : Promise.reject()).then(() => toast('Text je zkopírovaný.'), () => toast('Kopírování se nepovedlo.'));
+          } }, 'Kopírovat'),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => printDoc() }, 'Tisk'),
+          el('span', { class: 'grow' }),
+          el('button', { class: 'btn outline danger', type: 'button', onclick: () => {
+            if (!confirm('Smazat podklad „' + (d.title || 'Bez názvu') + '“? Vrátit jde jen krokem zpět (Cmd+Z).')) return;
+            change(mm => { mm.docs = docsOf(mm).filter(y => y.id !== docId); });
+          } }, 'Smazat'));
+        main.append(bar, el('article', { class: 'doc-read' }, el('h1', { class: 'doc-h1', text: d.title || 'Bez názvu' }), mdRender(d.text)));
+      }
+    } else {
+      main.append(el('div', { class: 't-empty', style: { padding: '30px' }, text: 'Tato mapa zatím nemá žádné podklady.' }));
+    }
+    v.replaceChildren(side, main);
+  }
+  function printDoc() {
+    document.body.classList.add('print-doc');
+    const done = () => { document.body.classList.remove('print-doc'); window.removeEventListener('afterprint', done); };
+    window.addEventListener('afterprint', done);
+    setTimeout(() => { window.print(); setTimeout(done, 1500); }, 60);
+  }
+
   // ---------------------------------------------------------------- menus, dialogs, toast
   let openMenuEl = null;
   function closeMenu() { if (openMenuEl) { openMenuEl.remove(); openMenuEl = null; } }
@@ -1620,7 +1774,7 @@
 
   // ---------------------------------------------------------------- boot
   function boot() {
-    dom.mapList = $('#mapList'); dom.search = $('#mapSearch'); dom.mapView = $('#mapView'); dom.tasksView = $('#tasksView'); dom.routeView = $('#routeView');
+    dom.mapList = $('#mapList'); dom.search = $('#mapSearch'); dom.mapView = $('#mapView'); dom.tasksView = $('#tasksView'); dom.routeView = $('#routeView'); dom.docsView = $('#docsView');
     dom.viewport = $('#viewport'); dom.world = $('#world'); dom.nodes = $('#nodes'); dom.links = $('#links');
     dom.empty = $('#emptyState'); dom.inspector = $('#inspector'); dom.tools = $('#mapTools'); dom.titleBar = $('#titleBar'); dom.toast = $('#toast');
 
