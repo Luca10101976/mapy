@@ -31,8 +31,7 @@ button { cursor: pointer; }
   display: flex; flex-direction: column; padding: 16px 12px calc(12px + var(--safe-b)) calc(12px + var(--safe-l));
 }
 .brand { font-weight: 650; font-size: 15px; letter-spacing: -0.01em; padding: 4px 8px 14px; display: flex; align-items: center; gap: 8px; }
-.brand-mark { width: 18px; height: 18px; border-radius: 5px; background: var(--ink); position: relative; }
-.brand-mark::after { content: ""; position: absolute; inset: 6px 5px; border-radius: 2px; background: #fff; }
+.brand-mark { width: 22px; height: 22px; border-radius: 6px; box-shadow: 0 0 0 1px var(--line); }
 .side-search { width: 100%; margin: 10px 0 8px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; outline: none; }
 .side-search:focus { border-color: var(--focus); }
 #mapList { flex: 1; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
