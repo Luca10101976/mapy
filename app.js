@@ -130,6 +130,7 @@
     file: 'M6 3h8l4 4v14H6zM14 3v4h4',
     restore: 'M4 12a8 8 0 1 0 3-6.2M4 4v5h5',
     share: 'M12 3v12M7 8l5-5 5 5M5 13v7h14v-7',
+    pin: 'M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21zM12 12a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
   };
   function icon(name, cls) {
     const s = document.createElementNS(SVGNS, 'svg');
@@ -149,6 +150,20 @@
   function validPos(p) {
     return p && Number.isFinite(+p.x) && Number.isFinite(+p.y) && Math.abs(p.x) < 1e5 && Math.abs(p.y) < 1e5 ? { x: +p.x, y: +p.y } : null;
   }
+  function validPlace(p) {
+    if (!p || typeof p !== 'object') return null;
+    const lat = +p.lat, lng = +p.lng;
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+    return { name: str(p.name, 200), lat, lng };
+  }
+  // Pole, která tato verze aplikace nezná, se zachovají (aby je starší verze při uložení nesmazala).
+  function keepUnknown(src, out) {
+    for (const k of Object.keys(src)) {
+      if (k in out || !/^[a-z][A-Za-z0-9_]{0,30}$/.test(k)) continue;
+      const v = src[k];
+      if (v === null || ['string', 'number', 'boolean', 'object'].includes(typeof v)) out[k] = v;
+    }
+  }
   function normNode(n, depth, seen) {
     if (!n || typeof n !== 'object' || depth > 14) return null;
     let id = ID_RE.test(n.id) ? n.id : uid();
@@ -166,8 +181,10 @@
       color: COLOR[n.color] ? n.color : '',
       collapsed: !!n.collapsed,
       pos: validPos(n.pos),
+      place: validPlace(n.place),
       children: [],
     };
+    keepUnknown(n, out);
     if (Array.isArray(n.children)) {
       for (const c of n.children.slice(0, 400)) { const x = normNode(c, depth + 1, seen); if (x) out.children.push(x); }
     }
@@ -177,7 +194,7 @@
     if (!m || typeof m !== 'object' || !ID_RE.test(m.id)) return null;
     if (m.purged) return { id: m.id, purged: true, updated: num(m.updated) };
     const seen = new Set();
-    return {
+    const out = {
       id: m.id,
       title: str(m.title, 300),
       subtitle: str(m.subtitle, 1000),
@@ -192,6 +209,8 @@
       updated: num(m.updated),
       deleted: num(m.deleted),
     };
+    keepUnknown(m, out);
+    return out;
   }
   function normWs(w) {
     const out = { v: 1, maps: {}, order: [] };
@@ -330,7 +349,7 @@
 
   // Po změně datového formátu (nová pole) si zařízení data znovu stáhne ze serveru,
   // aby starší verze aplikace nepřepsala pole, která ještě neznala.
-  const DATA_V = 2;
+  const DATA_V = 3;
   if (meta.dv !== DATA_V) { if (!meta.dirty) meta.rev = 0; meta.dv = DATA_V; }
 
   function liveMaps() { return ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && !m.deleted); }
@@ -495,11 +514,13 @@
   }
   function renderMain() {
     for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.view === ui.view);
+    if (!['map', 'tasks', 'route'].includes(ui.view)) ui.view = 'map';
     const isMap = ui.view === 'map';
-    dom.mapView.hidden = !isMap; dom.tasksView.hidden = isMap;
+    dom.mapView.hidden = !isMap; dom.tasksView.hidden = ui.view !== 'tasks'; dom.routeView.hidden = ui.view !== 'route';
     const m = cur();
-    dom.titleBar.textContent = isMap && m ? (m.title || m.root.text || '') : '';
-    if (isMap) renderMap(); else renderTasks();
+    dom.titleBar.textContent = ui.view !== 'tasks' && m ? (m.title || m.root.text || '') : '';
+    if (ui.view !== 'route' && rv.map) { rv.map.remove(); rv.map = null; rv.seq++; }
+    if (isMap) renderMap(); else if (ui.view === 'tasks') renderTasks(); else renderRoute();
   }
   function updateToolbar() {
     const tools = dom.tools; tools.replaceChildren();
@@ -648,6 +669,7 @@
     const parts = [];
     if (n.status) parts.push(el('span', null, el('i', { class: 'sdot s-' + n.status }), STATUS_LABEL[n.status]));
     if (n.cat) parts.push(el('span', { class: 'cat', text: n.cat }));
+    if (n.place) parts.push(el('span', { class: 'place' }, icon('pin'), shortPlace(n.place)));
     if (n.owner) parts.push(el('span', { text: n.owner }));
     if (n.due) parts.push(el('span', { class: isLate(n, today) ? 'late' : '', text: (isLate(n, today) ? 'Po termínu ' : 'Do ') + fmtDate(n.due) }));
     if (n.prio === 'high') parts.push(el('span', { class: 'hi', text: 'Vysoká priorita' }));
@@ -1039,6 +1061,7 @@
           el('datalist', { id: 'catsList' }, cats().map(o => el('option', { value: o }))));
         p.append(field('Priorita', el('select', { onchange: set('prio') }, PRIOS.map(x => el('option', { value: x.v, selected: n.prio === x.v, text: x.label })))));
       }
+      if (f.depth > 0) p.append(placeField(n));
       if (f.depth === 1) {
         p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Barva větve' }), el('div', { class: 'swatches' }, COLORS.map(c =>
           el('button', { type: 'button', class: 'swatch' + ((n.color || 'slate') === c.v ? ' on' : ''), title: c.label, 'aria-label': c.label, style: { background: c.hex },
@@ -1163,6 +1186,194 @@
     })(m.root);
     stack.pop();
     return out.concat(stack);
+  }
+
+  // ---------------------------------------------------------------- places & route
+  // Mapový podklad: OpenStreetMap (zesvětlený přes CSS). Hledání adres: Nominatim.
+  // Pěší trasy: FOSSGIS OSRM (routing.openstreetmap.de). Vše bez klíče; dotazy posíláme jen
+  // s původem stránky v hlavičce Referer (tajný klíč z adresy se neposílá).
+  const GEO_URL = 'https://nominatim.openstreetmap.org/search';
+  const ROUTE_URL = 'https://routing.openstreetmap.de/routed-foot/route/v1/driving/';
+  const REFERRER = 'strict-origin-when-cross-origin';
+  let lastGeo = 0;
+  async function geocode(q) {
+    const wait = lastGeo + 1100 - Date.now();
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    lastGeo = Date.now();
+    const u = GEO_URL + '?' + new URLSearchParams({ q, format: 'jsonv2', limit: '5', countrycodes: 'cz,sk', 'accept-language': 'cs' });
+    const r = await fetch(u, { referrerPolicy: REFERRER });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const list = await r.json();
+    return (Array.isArray(list) ? list : []).map(x => ({ lat: +x.lat, lng: +x.lon, name: str(x.display_name, 200) }))
+      .filter(x => Number.isFinite(x.lat) && Number.isFinite(x.lng));
+  }
+  function shortPlace(p) { return p && p.name ? p.name.split(',').slice(0, 2).join(',').trim() : ''; }
+  function stopsOf(m) {
+    const out = [];
+    walk(m.root, (n, depth) => { if (n.place) out.push({ n, depth }); });
+    return out;
+  }
+  function stopNumber(m, id) { const i = stopsOf(m).findIndex(s => s.n.id === id); return i < 0 ? 0 : i + 1; }
+
+  const routeCache = new Map(Object.entries(loadJSON('mm-routes-v1', {})));
+  function saveRouteCache() {
+    const keys = [...routeCache.keys()];
+    while (keys.length > 30) routeCache.delete(keys.shift());
+    try { localStorage.setItem('mm-routes-v1', JSON.stringify(Object.fromEntries(routeCache))); } catch (e) { /* ignore */ }
+  }
+  async function walkingRoute(points) {
+    const coords = points.map(p => p.lng.toFixed(6) + ',' + p.lat.toFixed(6)).join(';');
+    if (routeCache.has(coords)) return routeCache.get(coords);
+    const r = await fetch(ROUTE_URL + coords + '?overview=full&geometries=geojson&steps=false', { referrerPolicy: REFERRER });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    if (!d || d.code !== 'Ok' || !d.routes || !d.routes[0]) throw new Error('no route');
+    const rt = d.routes[0];
+    const res = { line: rt.geometry.coordinates.map(c => [c[1], c[0]]), dist: rt.distance, dur: rt.duration, legs: (rt.legs || []).map(l => l.distance) };
+    routeCache.set(coords, res); saveRouteCache();
+    return res;
+  }
+  function googleMapsUrl(stops) {
+    const pts = stops.map(s => s.n.place.lat.toFixed(6) + ',' + s.n.place.lng.toFixed(6));
+    const p = new URLSearchParams({ api: '1', origin: pts[0], destination: pts[pts.length - 1], travelmode: 'walking' });
+    if (pts.length > 2) p.set('waypoints', pts.slice(1, -1).join('|'));
+    return 'https://www.google.com/maps/dir/?' + p.toString();
+  }
+  function fmtKm(m) { return m >= 1000 ? (m / 1000).toFixed(1).replace('.', ',') + ' km' : Math.round(m / 10) * 10 + ' m'; }
+  function fmtMin(s) { const min = Math.round(s / 60); return min < 60 ? min + ' min' : Math.floor(min / 60) + ' h ' + (min % 60) + ' min'; }
+
+  let leafletReady = null;
+  function loadLeaflet() {
+    if (window.L) return Promise.resolve();
+    if (leafletReady) return leafletReady;
+    leafletReady = new Promise((res, rej) => {
+      document.head.append(el('link', { rel: 'stylesheet', href: 'vendor/leaflet/leaflet.css' }));
+      const s = el('script', { src: 'vendor/leaflet/leaflet.js' });
+      s.onload = () => res(); s.onerror = () => { leafletReady = null; rej(new Error('leaflet')); };
+      document.head.append(s);
+    });
+    return leafletReady;
+  }
+
+  const rv = { map: null, layer: null, fitKey: '', placing: null, seq: 0 };
+  function renderRoute() {
+    const v = dom.routeView;
+    const m = cur();
+    if (!m) { v.replaceChildren(el('div', { class: 't-empty', style: { padding: '24px' }, text: 'Nejdřív vyberte mapu vlevo.' })); rv.map = null; return; }
+    const stops = stopsOf(m);
+    const missing = m.root.children.filter(c => !c.place);
+    const side = el('div', { class: 'route-side' });
+    const stats = el('div', { class: 'route-stats', text: stops.length ? stops.length + ' zastávek' : '' });
+    side.append(el('h2', { class: 'route-title', text: m.title || m.root.text || 'Trasa' }), stats);
+    if (stops.length >= 2) {
+      side.append(el('a', { class: 'btn primary block', href: googleMapsUrl(stops.slice(0, 11)), target: '_blank', rel: 'noopener noreferrer',
+        onclick: () => { if (stops.length > 11) toast('Google Mapy přijmou nejvýš 11 zastávek, posílám prvních 11.'); } }, 'Otevřít trasu v Google Mapách'));
+    }
+    if (!stops.length) side.append(el('p', { class: 'route-help', text: 'Zatím tu nejsou žádná místa. Vyberte v mapě položku a v pravém panelu jí najděte místo, nebo ji umístěte níž ze seznamu „Bez místa“.' }));
+    const ol = el('ol', { class: 'stops' });
+    stops.forEach((s, i) => {
+      ol.append(el('li', { class: 'stop', onclick: () => { if (rv.map) rv.map.setView([s.n.place.lat, s.n.place.lng], Math.max(rv.map.getZoom(), 17)); } },
+        el('span', { class: 'num', text: String(i + 1) }),
+        el('span', { class: 'body' }, el('b', { text: s.n.text || 'Bez názvu' }), el('span', { class: 'pl', text: shortPlace(s.n.place) }), el('span', { class: 'leg', dataset: { leg: String(i) } }))));
+    });
+    side.append(ol);
+    if (missing.length) {
+      side.append(el('h3', { class: 'route-sub', text: 'Větve bez místa' }));
+      for (const n of missing) {
+        const placing = rv.placing === n.id;
+        side.append(el('div', { class: 'missing' + (placing ? ' on' : '') },
+          el('span', { text: n.text || 'Bez názvu' }),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => { rv.placing = placing ? null : n.id; renderRoute(); if (!placing) toast('Klepněte do mapy na místo zastávky.'); } }, placing ? 'Zrušit' : 'Umístit')));
+      }
+    }
+    side.append(el('p', { class: 'route-help', text: 'Pořadí zastávek odpovídá pořadí v mapě. Špendlík jde přetáhnout na přesné místo. Pěší trasa: OpenStreetMap.' }));
+    const holder = el('div', { id: 'routeMap', class: rv.placing ? 'placing' : '' });
+    v.replaceChildren(side, holder);
+
+    const seq = ++rv.seq;
+    loadLeaflet().then(() => {
+      if (seq !== rv.seq || ui.view !== 'route') return;
+      const L = window.L;
+      if (rv.map) { rv.map.remove(); rv.map = null; }
+      const map = L.map(holder, { zoomControl: true, attributionControl: true, tap: false });
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19, referrerPolicy: REFERRER,
+        attribution: '© přispěvatelé OpenStreetMap',
+      }).addTo(map);
+      rv.map = map;
+      map.invalidateSize();
+      const layer = L.layerGroup().addTo(map); rv.layer = layer;
+      const pts = stops.map(s => [s.n.place.lat, s.n.place.lng]);
+      const key = m.id + ':' + pts.length;
+      if (pts.length) map.fitBounds(L.latLngBounds(pts), { maxZoom: 17, padding: [40, 40] });
+      else map.setView(rv.lastCenter || [49.8, 15.5], rv.lastCenter ? 15 : 7);
+      if (rv.lastView && rv.fitKey === key) map.setView(rv.lastView.c, rv.lastView.z);
+      rv.fitKey = key;
+      map.on('moveend', () => { rv.lastView = { c: map.getCenter(), z: map.getZoom() }; });
+      stops.forEach((s, i) => {
+        const icon = L.divIcon({ className: 'stop-icon', html: String(i + 1), iconSize: [28, 28], iconAnchor: [14, 14] });
+        const mk = L.marker([s.n.place.lat, s.n.place.lng], { icon, draggable: true, keyboard: false }).addTo(layer);
+        mk.bindTooltip(el('span', { text: (i + 1) + '. ' + (s.n.text || '') }), { direction: 'top', offset: [0, -14] });
+        mk.on('dragend', () => {
+          const ll = mk.getLatLng(); const id = s.n.id;
+          change(mm => { const f = findNode(mm.root, id); if (f && f.node.place) { f.node.place.lat = +ll.lat.toFixed(6); f.node.place.lng = +ll.lng.toFixed(6); } });
+        });
+      });
+      map.on('click', e => {
+        if (!rv.placing) return;
+        const id = rv.placing; rv.placing = null;
+        change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = { name: 'Vlastní bod na mapě', lat: +e.latlng.lat.toFixed(6), lng: +e.latlng.lng.toFixed(6) }; });
+      });
+      if (pts.length >= 2) {
+        stats.textContent = stops.length + ' zastávek · počítám pěší trasu…';
+        walkingRoute(stops.map(s => s.n.place)).then(rt => {
+          if (seq !== rv.seq) return;
+          L.polyline(rt.line, { color: '#2563eb', weight: 4, opacity: 0.85 }).addTo(layer);
+          stats.textContent = stops.length + ' zastávek · ' + fmtKm(rt.dist) + ' · asi ' + fmtMin(rt.dur) + ' chůze';
+          rt.legs.forEach((d, i) => { const e = v.querySelector('[data-leg="' + (i + 1) + '"]'); if (e) e.textContent = fmtKm(d) + ' od předchozí'; });
+        }).catch(() => {
+          if (seq !== rv.seq) return;
+          L.polyline(pts, { color: '#2563eb', weight: 3, opacity: 0.7, dashArray: '6 8' }).addTo(layer);
+          stats.textContent = stops.length + ' zastávek · pěší trasu se nepodařilo spočítat, ukazuji přímé spojnice';
+        });
+      }
+      setTimeout(() => map.invalidateSize(), 50);
+    }).catch(() => { holder.replaceChildren(el('div', { class: 't-empty', style: { padding: '24px' }, text: 'Mapu se nepodařilo načíst. Zkontrolujte připojení k internetu.' })); });
+  }
+
+  // Pole „Místo“ v pravém panelu
+  function placeField(n) {
+    const id = n.id;
+    const box = el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Místo na trase' }));
+    if (n.place) {
+      const m = cur();
+      box.append(el('div', { class: 'place-box' },
+        el('div', null, el('b', { text: 'Zastávka ' + stopNumber(m, id) }), el('div', { class: 'pl', text: n.place.name })),
+        el('div', { class: 'place-acts' },
+          el('button', { class: 'btn outline', type: 'button', onclick: () => { ui.view = 'route'; saveUi(); renderMain(); renderInspector(); updateToolbar(); } }, 'Ukázat na trase'),
+          el('button', { class: 'btn outline danger', type: 'button', onclick: () => { change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = null; }); renderInspector(); } }, 'Odebrat'))));
+      return box;
+    }
+    const input = el('input', { type: 'text', maxlength: 200, placeholder: 'Adresa nebo název místa' });
+    const results = el('div', { class: 'geo-results' });
+    const go = async () => {
+      const q = input.value.trim(); if (q.length < 3) { toast('Napište adresu nebo název místa.'); return; }
+      results.replaceChildren(el('div', { class: 'muted', text: 'Hledám…' }));
+      try {
+        const list = await geocode(q);
+        results.replaceChildren();
+        if (!list.length) { results.append(el('div', { class: 'muted', text: 'Nic nenalezeno. Zkuste přidat město, nebo zastávku umístěte v pohledu Trasa.' })); return; }
+        for (const x of list) {
+          results.append(el('button', { type: 'button', class: 'geo-hit', text: x.name, onclick: () => {
+            change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = { name: x.name, lat: +x.lat.toFixed(6), lng: +x.lng.toFixed(6) }; });
+            renderInspector();
+          } }));
+        }
+      } catch (e) { results.replaceChildren(el('div', { class: 'muted', text: 'Hledání se nepovedlo. Zkuste to za chvíli.' })); }
+    };
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
+    box.append(el('div', { class: 'copy-row' }, input, el('button', { class: 'btn outline', type: 'button', onclick: go }, 'Najít')), results);
+    return box;
   }
 
   // ---------------------------------------------------------------- menus, dialogs, toast
@@ -1407,7 +1618,7 @@
 
   // ---------------------------------------------------------------- boot
   function boot() {
-    dom.mapList = $('#mapList'); dom.search = $('#mapSearch'); dom.mapView = $('#mapView'); dom.tasksView = $('#tasksView');
+    dom.mapList = $('#mapList'); dom.search = $('#mapSearch'); dom.mapView = $('#mapView'); dom.tasksView = $('#tasksView'); dom.routeView = $('#routeView');
     dom.viewport = $('#viewport'); dom.world = $('#world'); dom.nodes = $('#nodes'); dom.links = $('#links');
     dom.empty = $('#emptyState'); dom.inspector = $('#inspector'); dom.tools = $('#mapTools'); dom.titleBar = $('#titleBar'); dom.toast = $('#toast');
 

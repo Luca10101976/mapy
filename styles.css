@@ -236,6 +236,41 @@ table.tasks select:focus, table.tasks input:focus { border-color: var(--focus); 
 td.late input { color: var(--danger); font-weight: 600; }
 .t-empty { color: var(--muted); padding: 30px 0; }
 
+/* ---------- Route view ---------- */
+#routeView { flex: 1; display: flex; min-height: 0; }
+.route-side { width: 340px; flex: none; border-right: 1px solid var(--line); overflow-y: auto; padding: 18px 18px calc(24px + var(--safe-b)); }
+.route-title { font-size: 18px; margin: 0 0 4px; letter-spacing: -0.01em; }
+.route-stats { color: var(--muted); font-size: 13px; margin-bottom: 14px; min-height: 18px; }
+.route-side .btn.primary { text-decoration: none; height: 36px; }
+.route-help { color: var(--muted); font-size: 12.5px; line-height: 1.5; margin: 14px 0 0; }
+.route-sub { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 20px 0 6px; }
+.stops { list-style: none; margin: 14px 0 0; padding: 0; }
+.stop { display: flex; gap: 10px; padding: 9px 6px; border-radius: 8px; cursor: pointer; }
+.stop:hover { background: #f6f7f9; }
+.stop .num { flex: none; width: 24px; height: 24px; border-radius: 50%; background: var(--ink); color: #fff; font-size: 12px; font-weight: 650; display: flex; align-items: center; justify-content: center; }
+.stop .body { display: flex; flex-direction: column; min-width: 0; }
+.stop b { font-weight: 600; font-size: 13.5px; }
+.stop .pl, .stop .leg { font-size: 12px; color: var(--muted); }
+.stop .leg:empty { display: none; }
+.missing { display: flex; align-items: center; gap: 8px; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--line-2); font-size: 13px; }
+.missing.on { color: #1d4ed8; }
+#routeMap { flex: 1; min-width: 0; position: relative; isolation: isolate; z-index: 0; background: #f5f5f3; }
+#routeMap .leaflet-tile-pane { filter: grayscale(1) brightness(1.06) contrast(.88); }
+#routeMap.placing, #routeMap.placing .leaflet-container { cursor: crosshair; }
+.stop-icon { background: var(--ink); color: #fff; border: 2px solid #fff; border-radius: 50%; font: 650 12px/24px var(--font); text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
+.place-box { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: 13px; }
+.place-box .pl { color: var(--muted); font-size: 12.5px; margin-top: 2px; line-height: 1.4; }
+.place-acts { display: flex; gap: 8px; margin-top: 10px; }
+.geo-results { display: grid; gap: 4px; margin-top: 6px; }
+.geo-results .muted { color: var(--muted); font-size: 12.5px; }
+.geo-hit { text-align: left; border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 7px 10px; font-size: 12.5px; line-height: 1.4; }
+.geo-hit:hover { border-color: var(--focus); }
+.meta .place .icon { width: 12px; height: 12px; }
+@media (max-width: 900px) {
+  #routeView { flex-direction: column-reverse; }
+  .route-side { width: auto; max-height: 42%; border-right: 0; border-top: 1px solid var(--line); }
+}
+
 /* ---------- Menus, dialogs, toast ---------- */
 .menu {
   position: fixed; z-index: 50; min-width: 220px; background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 5px;
@@ -284,7 +319,7 @@ td.late input { color: var(--danger); font-weight: 600; }
 @page { size: A4 landscape; margin: 10mm; }
 @media print {
   html, body { height: auto; overflow: visible; background: #fff; }
-  #sidebar, #topbar, #inspector, #toast, .menu, .modal, #scrim, .add-item, .add-branch, .collapse-btn, #tasksView, .empty { display: none !important; }
+  #sidebar, #topbar, #inspector, #toast, .menu, .modal, #scrim, .add-item, .add-branch, .collapse-btn, #tasksView, #routeView, .empty { display: none !important; }
   #app, #main { display: block; padding: 0; }
   #mapView { position: static; }
   #viewport { position: relative; width: 1047px; height: 718px; overflow: hidden; }
