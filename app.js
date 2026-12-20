@@ -328,6 +328,11 @@
     history.replaceState(null, '', location.pathname + '?' + params.toString());
   })();
 
+  // Po změně datového formátu (nová pole) si zařízení data znovu stáhne ze serveru,
+  // aby starší verze aplikace nepřepsala pole, která ještě neznala.
+  const DATA_V = 2;
+  if (meta.dv !== DATA_V) { if (!meta.dirty) meta.rev = 0; meta.dv = DATA_V; }
+
   function liveMaps() { return ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && !m.deleted); }
   function cur() { const m = ws.maps[ui.currentId]; return m && !m.purged && !m.deleted ? m : null; }
   function saveUi() { try { localStorage.setItem(LS.ui, JSON.stringify(ui)); } catch (e) { /* ignore */ } }

@@ -1,5 +1,5 @@
 // Offline režim: aplikace se načte i bez internetu. Data map se sem neukládají (jsou v localStorage).
-const CACHE = 'mapy-v3';
+const CACHE = 'mapy-v4';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png'];
 
 self.addEventListener('install', e => {
