@@ -22,6 +22,7 @@
     { v: 'wait', label: 'Čeká' },
     { v: 'block', label: 'Blokováno' },
     { v: 'done', label: 'Hotovo' },
+    { v: 'drop', label: 'Vypuštěno' },
   ];
   const STATUS_LABEL = Object.fromEntries(STATUSES.map(s => [s.v, s.label]));
   const PRIOS = [
@@ -248,13 +249,14 @@
     return res;
   }
   function isTask(n) { return !!(n.status || n.due || n.owner); }
-  function isLate(n, today) { return !!(n.due && n.due < today && n.status !== 'done'); }
+  function isClosed(n) { return n.status === 'done' || n.status === 'drop'; }
+  function isLate(n, today) { return !!(n.due && n.due < today && !isClosed(n)); }
   function mapStats(m) {
     const t = todayStr(); let open = 0, late = 0, done = 0, total = 0;
     walk(m.root, (n, d) => {
       if (d === 0 || !isTask(n)) return;
       total++;
-      if (n.status === 'done') done++; else open++;
+      if (isClosed(n)) done++; else open++;
       if (isLate(n, t)) late++;
     });
     return { open, late, done, total };
@@ -349,7 +351,7 @@
 
   // Po změně datového formátu (nová pole) si zařízení data znovu stáhne ze serveru,
   // aby starší verze aplikace nepřepsala pole, která ještě neznala.
-  const DATA_V = 3;
+  const DATA_V = 4;
   if (meta.dv !== DATA_V) { if (!meta.dirty) meta.rev = 0; meta.dv = DATA_V; }
 
   function liveMaps() { return ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && !m.deleted); }
@@ -678,7 +680,7 @@
   function buildItems(children, depth, today) {
     const ul = el('ul', { class: 'items' });
     for (const n of children) {
-      const li = el('li', { class: 'item depth' + depth + (n.status === 'done' ? ' done' : '') },
+      const li = el('li', { class: 'item depth' + depth + (isClosed(n) ? ' done' : '') },
         el('div', { class: 'item-main', dataset: { id: n.id } },
           el('div', { class: 'itext', dataset: { textFor: n.id, ph: 'Napište text' }, text: n.text }),
           ui.showNotes && n.note ? el('div', { class: 'inote', text: n.note }) : null,
@@ -693,7 +695,7 @@
     const today = todayStr();
     const col = COLOR[n.color] || COLOR.slate;
     let total = 0, done = 0;
-    walk(n, (x, d) => { if (d > 0 && x.status) { total++; if (x.status === 'done') done++; } });
+    walk(n, (x, d) => { if (d > 0 && x.status && x.status !== 'drop') { total++; if (x.status === 'done') done++; } });
     const card = el('div', { class: 'card' + (n.collapsed ? ' collapsed' : ''), dataset: { id: n.id } },
       el('div', { class: 'card-head' },
         el('div', { class: 'ttl', dataset: { textFor: n.id, ph: 'Název větve' }, text: n.text }),
@@ -1112,9 +1114,9 @@
       });
     }
     const all = rows.filter(r => isTask(r.n));
-    const kOpen = all.filter(r => r.n.status !== 'done').length;
+    const kOpen = all.filter(r => !isClosed(r.n)).length;
     const kLate = all.filter(r => isLate(r.n, today)).length;
-    const kWeek = all.filter(r => r.n.due && r.n.status !== 'done' && r.n.due >= today && r.n.due <= week).length;
+    const kWeek = all.filter(r => r.n.due && !isClosed(r.n) && r.n.due >= today && r.n.due <= week).length;
     const kDone = all.filter(r => r.n.status === 'done').length;
     const setF = patch => { ui.taskFilter = Object.assign({}, f, patch); saveUi(); renderTasks(); };
     const kpi = (k, n, l, cls) => el('button', { type: 'button', class: 'kpi' + (cls ? ' ' + cls : '') + (f.kpi === k ? ' on' : ''), onclick: () => setF({ kpi: f.kpi === k ? '' : k }) },
@@ -1137,13 +1139,13 @@
       const q = (ff.q || '').trim().toLowerCase();
       let list = (ff.only === 'all' ? rows : all).filter(r => {
         const n = r.n;
-        if (ff.status === 'open' && n.status === 'done') return false;
+        if (ff.status === 'open' && isClosed(n)) return false;
         if (ff.status !== 'open' && ff.status !== 'all' && n.status !== ff.status) return false;
         if (ff.owner && n.owner !== ff.owner) return false;
         if (ff.cat === '-' ? n.cat : (ff.cat && n.cat !== ff.cat)) return false;
-        if (ff.kpi === 'open' && n.status === 'done') return false;
+        if (ff.kpi === 'open' && isClosed(n)) return false;
         if (ff.kpi === 'late' && !isLate(n, today)) return false;
-        if (ff.kpi === 'week' && !(n.due && n.status !== 'done' && n.due >= today && n.due <= week)) return false;
+        if (ff.kpi === 'week' && !(n.due && !isClosed(n) && n.due >= today && n.due <= week)) return false;
         if (ff.kpi === 'done' && n.status !== 'done') return false;
         if (q && !(n.text + ' ' + n.note + ' ' + n.owner + ' ' + n.cat + ' ' + r.path.join(' ')).toLowerCase().includes(q)) return false;
         return true;
@@ -1158,7 +1160,7 @@
       for (const r of list) {
         const n = r.n, mid = r.m.id, id = n.id;
         const upd = (k, val) => { change(mm => { const g = findNode(mm.root, id); if (g) g.node[k] = val; }, { noRender: true }, mid); renderTasks(); };
-        tb.append(el('tr', { class: n.status === 'done' ? 'done' : '' },
+        tb.append(el('tr', { class: isClosed(n) ? 'done' : '' },
           el('td', null, el('div', { class: 't-text', text: n.text || 'Bez textu', onclick: () => openMap(mid, id) }), el('div', { class: 't-path', text: r.path.join(' › ') })),
           el('td', null, el('input', { type: 'text', value: n.cat, list: 'catsAll', maxlength: 60, placeholder: '—', onchange: e => upd('cat', e.target.value.trim()) })),
           el('td', null, el('select', { onchange: e => upd('status', e.target.value) }, STATUSES.map(s => el('option', { value: s.v, selected: n.status === s.v, text: s.label })))),
@@ -1543,7 +1545,7 @@
       lines.push('');
       (function rec(list, d) {
         for (const n of list) {
-          lines.push('  '.repeat(d) + '- ' + (n.status === 'done' ? '[x] ' : n.status ? '[ ] ' : '') + (n.text || '…') + metaTxt(n));
+          lines.push('  '.repeat(d) + '- ' + (n.status === 'done' ? '[x] ' : n.status === 'drop' ? '[-] ' : n.status ? '[ ] ' : '') + (n.text || '…') + metaTxt(n));
           if (n.note) lines.push('  '.repeat(d + 1) + n.note.replace(/\n/g, '\n' + '  '.repeat(d + 1)));
           rec(n.children, d + 1);
         }
