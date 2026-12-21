@@ -424,3 +424,4 @@ td.late input { color: var(--danger); font-weight: 600; }
 .tag.t-ukol, .tdot.t-ukol { background: #dbeafe; color: #1e40af; }
 .tag.t-obecne, .tdot.t-obecne { background: #f3f4f6; color: #374151; }
 .tdot { width: 9px; height: 9px; border-radius: 3px; display: inline-block; flex: none; box-shadow: inset 0 0 0 1px rgba(0,0,0,.12); }
+.geo-alt { display: grid; gap: 6px; margin-bottom: 10px; }

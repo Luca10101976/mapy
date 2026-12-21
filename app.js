@@ -1681,11 +1681,18 @@
     const st = stopsOf(m); if (!st.length) return null;
     return { lat: st.reduce((a, s) => a + s.n.place.lat, 0) / st.length, lng: st.reduce((a, s) => a + s.n.place.lng, 0) / st.length };
   }
+  let geoAlt = null; // další nalezená místa k poslední položce, kdyby první nesedělo
+  function setPlace(id, x) {
+    change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = { name: x.name, lat: +x.lat.toFixed(6), lng: +x.lng.toFixed(6) }; });
+  }
   function placeField(n) {
     const id = n.id;
     const box = el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Místo na trase' }));
     if (n.place) {
       const m = cur();
+      const alts = geoAlt && geoAlt.id === id ? geoAlt.list.filter(x => x.name !== n.place.name || x.lat !== n.place.lat) : [];
+      if (alts.length) box.append(el('div', { class: 'geo-alt' }, el('div', { class: 'muted', text: 'Nesedí to? Vyberte jiné nalezené místo:' }),
+        alts.map(x => el('button', { type: 'button', class: 'geo-hit', text: x.name, onclick: () => { setPlace(id, x); toast('Místo je změněné.'); showOnRoute(id); } }))));
       box.append(el('div', { class: 'place-box' },
         el('div', null, el('b', { text: 'Zastávka ' + stopNumber(m, id) }), el('div', { class: 'pl', text: n.place.name })),
         el('div', { class: 'place-acts' },
@@ -1702,13 +1709,11 @@
         const list = await geocode(q, stopsCenter(cur()));
         results.replaceChildren();
         if (!list.length) { results.append(el('div', { class: 'muted', text: 'Nic nenalezeno. Zkuste napsat ulici a město, nebo bod umístěte ručně tlačítkem níž.' })); return; }
-        for (const x of list) {
-          results.append(el('button', { type: 'button', class: 'geo-hit', text: x.name, onclick: () => {
-            change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = { name: x.name, lat: +x.lat.toFixed(6), lng: +x.lng.toFixed(6) }; });
-            toast('Místo je uložené.');
-            showOnRoute(id);
-          } }));
-        }
+        // Nejlepší výsledek se uloží hned; ostatní zůstanou v panelu na výběr.
+        geoAlt = list.length > 1 ? { id, list } : null;
+        setPlace(id, list[0]);
+        toast(list.length > 1 ? 'Místo je uložené. Kdyby nesedělo, v panelu jsou další nalezená.' : 'Místo je uložené.');
+        showOnRoute(id);
       } catch (e) { results.replaceChildren(el('div', { class: 'muted', text: 'Hledání se nepovedlo. Zkuste to za chvíli.' })); }
     };
     input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
