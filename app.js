@@ -909,6 +909,13 @@
       b.x = gesture.b0.x + dx / c.z; b.y = gesture.b0.y + dy / c.z;
       place(gesture.el, b.x, b.y);
       drawLinks(cur());
+      // Karta puštěná na jinou kartu (nebo na střed) se k ní přepojí.
+      const t = dropTargetAt(e.clientX, e.clientY, gesture.id);
+      if (gesture.target !== t) {
+        if (gesture.targetEl) gesture.targetEl.classList.remove('drop-target');
+        gesture.target = t; gesture.targetEl = t ? dom.nodes.querySelector('.card[data-id="' + CSS.escape(t) + '"], .center[data-id="' + CSS.escape(t) + '"]') : null;
+        if (gesture.targetEl) gesture.targetEl.classList.add('drop-target');
+      }
     }
   }
   function onPointerUp(e) {
@@ -918,7 +925,9 @@
     const g = gesture;
     if (pointers.size === 0) gesture = null;
     else if (g && g.type === 'pinch') gesture = null;
-    if (g && g.type === 'drag' && g.moved) {
+    if (g && g.targetEl) g.targetEl.classList.remove('drop-target');
+    if (g && g.type === 'drag' && g.moved && g.target) { reparentCard(g.id, g.target); }
+    else if (g && g.type === 'drag' && g.moved) {
       const boxes = lay.boxes;
       const gb = boxes.get(g.id);
       if (gb && gb.sub) {
@@ -927,6 +936,59 @@
       } else change(m => { for (const k of m.root.children) { const b = boxes.get(k.id); if (b) k.pos = { x: Math.round(b.x), y: Math.round(b.y) }; } });
     }
     if (suppressClick) setTimeout(() => { suppressClick = false; }, 0);
+  }
+  function dropTargetAt(x, y, dragId) {
+    const m = cur(); if (!m) return null;
+    const f = findNode(m.root, dragId); if (!f) return null;
+    for (const elx of document.elementsFromPoint(x, y)) {
+      const host = elx.closest && elx.closest('.card, .center');
+      if (!host || !dom.nodes.contains(host)) continue;
+      const tid = host.dataset.id;
+      if (tid === dragId) continue;
+      if (tid === f.parent.id) return null; // už k ní patří
+      if (findNode(f.node, tid)) return null; // nejde přepojit pod vlastní podkartu
+      return tid;
+    }
+    return null;
+  }
+  // Přesune kartu (s vším, co pod ní je) pod jinou kartu; na střed mapy jako hlavní větev.
+  function reparentCard(id, targetId) {
+    const m = cur(); if (!m) return;
+    const f = findNode(m.root, id); const t = findNode(m.root, targetId);
+    if (!f || !t || f.depth === 0 || findNode(f.node, targetId) || f.parent.id === targetId) return;
+    change(mm => {
+      const g = findNode(mm.root, id); const tt = findNode(mm.root, targetId); if (!g || !tt) return;
+      g.parent.children.splice(g.index, 1);
+      const n = g.node; n.pos = null;
+      if (tt.depth === 0) { n.card = false; if (!COLOR[n.color]) n.color = nextColor(mm); }
+      else { n.card = true; tt.node.collapsed = false; }
+      tt.node.children.push(n);
+    });
+    selected = { kind: 'node', id }; markSelection(); renderInspector();
+    toast('Karta je napojená na „' + (t.depth === 0 ? 'střed mapy' : (t.node.text || TAG_LABEL[t.node.tag] || 'kartu bez názvu')) + '“.', 'Vrátit', undo);
+  }
+  function cardTargets(m, id) {
+    // Karty, na které jde kartu napojit: střed, hlavní větve a vytažené karty (mimo ni samotnou a její podkarty).
+    const f = findNode(m.root, id); const out = [{ id: m.root.id, label: 'Střed mapy (hlavní větev)' }];
+    const rec = (n, depth, prefix) => {
+      for (const c of n.children) {
+        const isCard = depth === 0 || c.card;
+        if (c.id === id) continue;
+        if (isCard) {
+          const label = prefix + (c.text || (c.tag ? TAG_LABEL[c.tag] : 'Bez názvu'));
+          out.push({ id: c.id, label }); rec(c, depth + 1, prefix + '\u00a0\u00a0');
+        } else rec(c, depth + 1, prefix);
+      }
+    };
+    rec(m.root, 0, '');
+    return out.filter(o => !(f && findNode(f.node, o.id)));
+  }
+  function cardParent(m, id) {
+    // Nejbližší nadřazená karta (střed, hlavní větev nebo vytažená karta).
+    const f = findNode(m.root, id); if (!f) return null;
+    let x = f;
+    while (x && x.parent) { const p = findNode(m.root, x.parent.id); if (!p) return null; if (p.depth <= 1 || p.node.card) return p.node.id; x = p; }
+    return null;
   }
   function onCanvasClick(e) {
     if (suppressClick) { e.stopPropagation(); e.preventDefault(); suppressClick = false; return; }
@@ -1200,6 +1262,11 @@
         p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Barva větve' }), el('div', { class: 'swatches' }, COLORS.map(c =>
           el('button', { type: 'button', class: 'swatch' + ((n.color || 'slate') === c.v ? ' on' : ''), title: c.label, 'aria-label': c.label, style: { background: c.hex },
             onclick: () => { change(mm => { const g = findNode(mm.root, id); if (g) g.node.color = c.v; }); renderInspector(); } })))));
+      }
+      if (f.depth === 1 || n.card) {
+        const cur0 = cardParent(m, id);
+        p.append(field('Napojit na', el('select', { onchange: e => { if (e.target.value && e.target.value !== cur0) reparentCard(id, e.target.value); } },
+          cardTargets(m, id).map(o => el('option', { value: o.id, selected: o.id === cur0, text: o.label })))));
       }
       const acts = el('div', { class: 'insp-actions' });
       if (f.depth === 0) {
