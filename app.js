@@ -194,6 +194,7 @@
       pos: validPos(n.pos),
       place: validPlace(n.place),
       files: validFiles(n.files),
+      card: depth >= 2 && !!n.card,
       children: [],
     };
     keepUnknown(n, out);
@@ -368,7 +369,7 @@
 
   // Po změně datového formátu (nová pole) si zařízení data znovu stáhne ze serveru,
   // aby starší verze aplikace nepřepsala pole, která ještě neznala.
-  const DATA_V = 6;
+  const DATA_V = 7;
   if (meta.dv !== DATA_V) { if (!meta.dirty) meta.rev = 0; meta.dv = DATA_V; }
 
   function liveMaps() { return ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && !m.deleted); }
@@ -590,14 +591,22 @@
       el('h1', { text: m.title || 'Název mapy' }), m.subtitle ? el('p', { text: m.subtitle }) : null);
     const center = buildCenter(m.root);
     const cards = m.root.children.map(c => ({ node: c, el: buildCard(c) }));
+    // Karty vytažené z jiných karet (u položek s příznakem card), v pořadí rodič před potomkem.
+    const subs = [];
+    const collect = (node, top) => {
+      if (node.collapsed) return;
+      const rec = x => { for (const c of x.children) { if (c.card) { subs.push({ node: c, top, parentId: node.id, el: buildCard(c, top) }); collect(c, top); } else if (!c.collapsed) rec(c); } };
+      rec(node);
+    };
+    for (const c of m.root.children) collect(c, c);
     const notes = m.notes.length ? el('div', { class: 'notes-bar' }, m.notes.map(n =>
       el('div', { class: 'note-row k-' + n.kind, dataset: { noteId: n.id } }, el('b', { text: NOTE_LABEL[n.kind] }), el('span', { text: n.text || '…' })))) : null;
     const source = m.source ? el('div', { class: 'source-line', dataset: { kind: 'source' }, text: m.source }) : null;
 
-    dom.nodes.append(head, center, ...cards.map(c => c.el));
+    dom.nodes.append(head, center, ...cards.map(c => c.el), ...subs.map(c => c.el));
     if (notes) dom.nodes.append(notes);
     if (source) dom.nodes.append(source);
-    lay = layout(m, { head, center, cards, notes, source });
+    lay = layout(m, { head, center, cards, subs, notes, source });
     drawLinks(m);
     markSelection();
     const c = cam();
@@ -638,6 +647,36 @@
       k.done = true;
     }
     for (const k of ks) { place(k.el, k.x, k.y); boxes.set(k.node.id, { x: k.x, y: k.y, w: k.w, h: k.h }); }
+    const colBottom = new Map();
+    // Po vrstvách (nejdřív karty u hlavních větví) a v každé vrstvě shora dolů podle rodiče, aby každá stála u své.
+    const subs = els.subs || [];
+    const lvl = new Map();
+    for (const s of subs) lvl.set(s.node.id, (lvl.get(s.parentId) || 0) + 1);
+    const order = [];
+    for (let L = 1, cnt = 0; cnt < subs.length && L < 30; L++) {
+      const wave = subs.filter(s => lvl.get(s.node.id) === L); cnt += wave.length;
+      wave.forEach((s, i) => { s.ord = i; });
+      order.push(wave);
+    }
+    const placeSub = s => {
+      const pb = boxes.get(s.parentId); if (!pb) return;
+      s.w = s.el.offsetWidth; s.h = s.el.offsetHeight;
+      const right = pb.x + pb.w / 2 >= 0;
+      let x, y;
+      if (s.node.pos) { x = pb.x + s.node.pos.x; y = pb.y + s.node.pos.y; }
+      else {
+        x = right ? pb.x + pb.w + GAP_X * 0.7 : pb.x - GAP_X * 0.7 - s.w;
+        const key = (right ? 'R' : 'L') + Math.round(x / 40);
+        y = colBottom.has(key) ? Math.max(pb.y, colBottom.get(key) + GAP_Y) : pb.y;
+        colBottom.set(key, y + s.h);
+      }
+      place(s.el, x, y);
+      boxes.set(s.node.id, { x, y, w: s.w, h: s.h, sub: true, parentId: s.parentId, color: s.top.color });
+    };
+    for (const wave of order) {
+      wave.sort((a, b2) => ((boxes.get(a.parentId) || {}).y || 0) - ((boxes.get(b2.parentId) || {}).y || 0) || a.ord - b2.ord);
+      wave.forEach(placeSub);
+    }
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const b of boxes.values()) { minX = Math.min(minX, b.x); minY = Math.min(minY, b.y); maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h); }
@@ -677,6 +716,18 @@
       p.setAttribute('stroke', (COLOR[k.color] || COLOR.slate).soft);
       dom.links.append(p);
     }
+    for (const b of lay.boxes.values()) {
+      if (!b.sub) continue;
+      const pb = lay.boxes.get(b.parentId); if (!pb) continue;
+      const right = b.x + b.w / 2 >= pb.x + pb.w / 2;
+      const sx = right ? pb.x + pb.w : pb.x, sy = pb.y + Math.min(26, pb.h / 2);
+      const ex = right ? b.x : b.x + b.w, ty = b.y + Math.min(26, b.h / 2);
+      const dx = (ex - sx) * 0.5;
+      const p = document.createElementNS(SVGNS, 'path');
+      p.setAttribute('d', 'M' + sx + ',' + sy + ' C' + (sx + dx) + ',' + sy + ' ' + (ex - dx) + ',' + ty + ' ' + ex + ',' + ty);
+      p.setAttribute('stroke', (COLOR[b.color] || COLOR.slate).soft);
+      dom.links.append(p);
+    }
   }
   function buildCenter(root) {
     return el('div', { class: 'center', dataset: { id: root.id } },
@@ -700,6 +751,7 @@
   function buildItems(children, depth, today) {
     const ul = el('ul', { class: 'items' });
     for (const n of children) {
+      if (n.card) continue; // samostatná karta se kreslí vedle, napojená čárou
       const li = el('li', { class: 'item depth' + depth + (isClosed(n) ? ' done' : '') },
         el('div', { class: 'item-main', dataset: { id: n.id } },
           el('div', { class: 'itext', dataset: { textFor: n.id, ph: 'Napište text' }, text: n.text }),
@@ -711,19 +763,21 @@
     }
     return ul;
   }
-  function buildCard(n) {
+  function buildCard(n, top) {
     const today = todayStr();
-    const col = COLOR[n.color] || COLOR.slate;
+    const col = COLOR[(top || n).color] || COLOR.slate;
     let total = 0, done = 0;
     walk(n, (x, d) => { if (d > 0 && x.status && x.status !== 'drop') { total++; if (x.status === 'done') done++; } });
-    const card = el('div', { class: 'card' + (n.collapsed ? ' collapsed' : ''), dataset: { id: n.id } },
+    const card = el('div', { class: 'card' + (n.card ? ' sub' : '') + (n.collapsed ? ' collapsed' : ''), dataset: { id: n.id } },
       el('div', { class: 'card-head' },
-        el('div', { class: 'ttl', dataset: { textFor: n.id, ph: 'Název větve' }, text: n.text }),
+        el('div', { class: 'ttl', dataset: { textFor: n.id, ph: n.card ? 'Název karty' : 'Název větve' }, text: n.text }),
         n.children.length ? el('button', { class: 'collapse-btn', type: 'button', title: n.collapsed ? 'Rozbalit' : 'Sbalit', dataset: { act: 'collapse' } }, icon('chevron')) : null),
       (ui.showNotes && n.note) || metaRow(n, today) ? el('div', { class: 'card-sub' }, ui.showNotes && n.note ? el('div', { class: 'inote', text: n.note }) : null, metaRow(n, today)) : null,
       total ? el('div', { class: 'progress' }, el('div', { class: 'bar' }, el('i', { style: { width: Math.round(done / total * 100) + '%' } })), done + ' z ' + total + ' hotovo') : null,
-      n.children.length && !n.collapsed ? buildItems(n.children, 1, today) : null,
-      el('button', { class: 'add-item', type: 'button', dataset: { act: 'add-item' } }, icon('plus'), 'Položka'));
+      n.children.some(c => !c.card) && !n.collapsed ? buildItems(n.children, 1, today) : null,
+      el('div', { class: 'card-foot' },
+        el('button', { class: 'add-item', type: 'button', dataset: { act: 'add-item' } }, icon('plus'), 'Položka'),
+        el('button', { class: 'add-item add-sub', type: 'button', title: 'Nová karta napojená na tuhle', dataset: { act: 'add-subcard' } }, icon('plus'), 'Větev')));
     card.style.setProperty('--accent', col.hex);
     return card;
   }
@@ -789,7 +843,7 @@
     applyCam();
   }
   function autoLayout() {
-    change(m => { for (const k of m.root.children) k.pos = null; });
+    change(m => { for (const k of m.root.children) k.pos = null; walk(m.root, n => { if (n.card) n.pos = null; }); });
     fitView();
   }
 
@@ -854,7 +908,11 @@
     else if (g && g.type === 'pinch') gesture = null;
     if (g && g.type === 'drag' && g.moved) {
       const boxes = lay.boxes;
-      change(m => { for (const k of m.root.children) { const b = boxes.get(k.id); if (b) k.pos = { x: Math.round(b.x), y: Math.round(b.y) }; } });
+      const gb = boxes.get(g.id);
+      if (gb && gb.sub) {
+        const pb = boxes.get(gb.parentId);
+        if (pb) change(m => { const f = findNode(m.root, g.id); if (f) f.node.pos = { x: Math.round(gb.x - pb.x), y: Math.round(gb.y - pb.y) }; });
+      } else change(m => { for (const k of m.root.children) { const b = boxes.get(k.id); if (b) k.pos = { x: Math.round(b.x), y: Math.round(b.y) }; } });
     }
     if (suppressClick) setTimeout(() => { suppressClick = false; }, 0);
   }
@@ -867,6 +925,7 @@
       const id = host && host.dataset.id;
       if (act.dataset.act === 'add-branch') addChild(cur().root.id);
       else if (act.dataset.act === 'add-item' && id) addChild(id);
+      else if (act.dataset.act === 'add-subcard' && id) addChild(id, { card: true });
       else if (act.dataset.act === 'collapse' && id) change(m => { const f = findNode(m.root, id); if (f) f.node.collapsed = !f.node.collapsed; });
       return;
     }
@@ -964,7 +1023,7 @@
     const m = cur(); const f = m && findNode(m.root, id);
     lastFinishedNew = null;
     if (!f) { renderMain(); return; }
-    if (isNew && !text && f.depth > 0) {
+    if (isNew && (!text || !save) && f.depth > 0) {
       // nová prázdná položka se nevytváří
       const h = hist[m.id]; if (h && h.u.length) { h.u.pop(); }
       f.parent.children.splice(f.index, 1); m.updated = Date.now();
@@ -981,11 +1040,11 @@
     if (isNew && text) lastFinishedNew = id;
     renderInspector();
   }
-  function addChild(parentId) {
+  function addChild(parentId, extra) {
     let newId = null;
     change(m => {
       const f = findNode(m.root, parentId); if (!f) return;
-      const n = newNode('');
+      const n = newNode('', f.depth > 0 ? extra : null);
       if (f.depth === 0) n.color = nextColor(m); else n.cat = f.node.cat;
       f.node.children.push(n); f.node.collapsed = false; newId = n.id;
     }, { coalesce: 'new:x' + Date.now() });
@@ -1003,6 +1062,7 @@
       const n = newNode('');
       if (g.depth === 1) n.color = nextColor(mm);
       n.cat = g.node.cat;
+      if (g.node.card) n.card = true;
       g.parent.children.splice(g.index + 1, 0, n); newId = n.id;
     });
     if (!newId) return;
@@ -1090,7 +1150,7 @@
       if (!f) { selected = null; p.hidden = true; return; }
       const n = f.node, id = n.id;
       const set = (k, coalesce) => e => change(mm => { const g = findNode(mm.root, id); if (g) g.node[k] = e.target.value; }, { coalesce: coalesce ? k + ':' + id : null });
-      const title = f.depth === 0 ? 'Střed mapy' : f.depth === 1 ? 'Větev' : 'Položka';
+      const title = f.depth === 0 ? 'Střed mapy' : f.depth === 1 ? 'Větev' : n.card ? 'Karta' : 'Položka';
       p.append(head(title));
       let textAtFocus = n.text;
       p.append(field(f.depth === 0 ? 'Hlavní téma' : 'Text', el('textarea', { value: n.text, maxlength: 2000, oninput: set('text', true),
@@ -1130,6 +1190,8 @@
           el('button', { class: 'btn outline', type: 'button', onclick: () => addSibling(id) }, icon('plus'), f.depth === 1 ? 'Další větev' : 'Další položka'),
           el('button', { class: 'btn outline', type: 'button', disabled: f.index === 0, onclick: () => moveNode(id, -1) }, icon('up'), 'Výš'),
           el('button', { class: 'btn outline', type: 'button', disabled: f.index === f.parent.children.length - 1, onclick: () => moveNode(id, 1) }, icon('down'), 'Níž'));
+        if (f.depth >= 2) acts.append(el('button', { class: 'btn outline wide', type: 'button', onclick: () => { change(mm => { const g = findNode(mm.root, id); if (g) { g.node.card = !g.node.card; g.node.pos = null; } }); renderInspector(); } },
+          n.card ? 'Vrátit zpátky do karty' : 'Vytáhnout jako samostatnou kartu'));
         if (f.depth >= 2) acts.append(el('button', { class: 'btn outline wide', type: 'button', onclick: () => indentNode(id, -1) }, 'Posunout o úroveň výš'));
         if (f.index > 0 && f.depth >= 1) acts.append(el('button', { class: 'btn outline wide', type: 'button', onclick: () => indentNode(id, 1) }, f.depth === 1 ? 'Vložit do předchozí větve' : 'Vložit pod předchozí'));
         acts.append(el('button', { class: 'btn outline danger wide', type: 'button', onclick: () => deleteNode(id) }, icon('trash'), f.depth === 1 ? 'Smazat větev' : 'Smazat položku'));

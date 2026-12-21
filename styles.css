@@ -150,6 +150,10 @@ button { cursor: pointer; }
 }
 .add-item:hover { background: #f8f9fa; color: var(--ink-2); }
 .add-item .icon { width: 14px; height: 14px; }
+.card-foot { display: flex; gap: 2px; margin: 2px 8px 8px; }
+.card-foot .add-item { margin: 0; width: auto; flex: 1; }
+.card-foot .add-sub { flex: 0 0 auto; }
+.card.sub { width: 280px; }
 
 [contenteditable="true"], [contenteditable="plaintext-only"] { cursor: text; }
 .editing { outline: 2px solid var(--focus) !important; outline-offset: 2px; border-radius: 3px; background: #fff; color: var(--ink) !important; text-decoration: none !important; }
