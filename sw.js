@@ -1,6 +1,6 @@
 // Offline režim: aplikace se načte i bez internetu. Data map se sem neukládají (jsou v localStorage).
-const CACHE = 'mapy-v12';
-const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './vendor/leaflet/leaflet.js', './vendor/leaflet/leaflet.css'];
+const CACHE = 'mapy-v13';
+const ASSETS = ['./', './index.html', './styles.css', './app.js', './rescue.js', './manifest.webmanifest', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './vendor/leaflet/leaflet.js', './vendor/leaflet/leaflet.css'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
@@ -16,7 +16,7 @@ self.addEventListener('fetch', e => {
   // Síť napřed (aby se rychle projevily aktualizace), cache jako záloha offline.
   const cacheKey = req.mode === 'navigate' ? './index.html' : req;
   e.respondWith(
-    fetch(req).then(res => {
+    fetch(req, { cache: 'no-cache' }).then(res => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(cacheKey, copy)); }
       return res;
     }).catch(() => caches.match(cacheKey, { ignoreSearch: true }).then(r => r || caches.match('./index.html')))

@@ -2125,5 +2125,6 @@
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+  function bootSafe() { boot(); window.__mapyBooted = true; }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootSafe); else bootSafe();
 })();
