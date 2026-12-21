@@ -131,6 +131,7 @@
     file: 'M6 3h8l4 4v14H6zM14 3v4h4',
     restore: 'M4 12a8 8 0 1 0 3-6.2M4 4v5h5',
     share: 'M12 3v12M7 8l5-5 5 5M5 13v7h14v-7',
+    clip: 'M20 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8',
     pin: 'M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21zM12 12a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z',
   };
   function icon(name, cls) {
@@ -183,6 +184,7 @@
       collapsed: !!n.collapsed,
       pos: validPos(n.pos),
       place: validPlace(n.place),
+      files: validFiles(n.files),
       children: [],
     };
     keepUnknown(n, out);
@@ -357,7 +359,7 @@
 
   // Po změně datového formátu (nová pole) si zařízení data znovu stáhne ze serveru,
   // aby starší verze aplikace nepřepsala pole, která ještě neznala.
-  const DATA_V = 5;
+  const DATA_V = 6;
   if (meta.dv !== DATA_V) { if (!meta.dirty) meta.rev = 0; meta.dv = DATA_V; }
 
   function liveMaps() { return ws.order.map(id => ws.maps[id]).filter(m => m && !m.purged && !m.deleted); }
@@ -678,6 +680,7 @@
     if (n.status) parts.push(el('span', null, el('i', { class: 'sdot s-' + n.status }), STATUS_LABEL[n.status]));
     if (n.cat) parts.push(el('span', { class: 'cat', text: n.cat }));
     if (n.place) parts.push(el('span', { class: 'place' }, icon('pin'), shortPlace(n.place)));
+    if (filesOf(n).length) parts.push(el('span', { class: 'place', title: filesOf(n).map(f => f.name).join(', ') }, icon('clip'), filesLabel(filesOf(n).length)));
     const dl = docsForNode(cur(), n);
     if (dl.length) parts.push(el('span', { class: 'place', title: dl.map(d => d.title).join(', ') }, icon('file'), dl.length === 1 ? 'V podkladu' : 'V podkladech (' + dl.length + ')'));
     if (n.owner) parts.push(el('span', { text: n.owner }));
@@ -1097,6 +1100,7 @@
           el('datalist', { id: 'catsList' }, cats().map(o => el('option', { value: o }))));
         p.append(field('Priorita', el('select', { onchange: set('prio') }, PRIOS.map(x => el('option', { value: x.v, selected: n.prio === x.v, text: x.label })))));
       }
+      if (f.depth > 0) p.append(filesField(n));
       if (f.depth > 0) p.append(placeField(n));
       if (f.depth > 0) {
         const dl = docsForNode(m, n);
@@ -1383,6 +1387,177 @@
   }
 
   // Pole „Místo“ v pravém panelu
+  // ---------------------------------------------------------------- přílohy (obrázky, PDF, dokumenty)
+  // Data souborů leží v samostatné tabulce mm_files; v mapě je u položky jen popis (id, název, typ, velikost).
+  const FILE_TYPES = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'application/pdf': 'pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  };
+  const EXT_TYPES = Object.fromEntries(Object.entries(FILE_TYPES).map(([k, v]) => [v, k]));
+  EXT_TYPES.jpeg = 'image/jpeg';
+  const MAX_FILE = 5000000;
+  const fileUrls = new Map();
+  function filesOf(n) { return Array.isArray(n.files) ? n.files : []; }
+  function validFiles(a) {
+    if (!Array.isArray(a)) return [];
+    return a.slice(0, 30).filter(f => f && ID_RE.test(f.id) && FILE_TYPES[f.mime]).map(f => ({
+      id: f.id, name: str(f.name, 200) || 'Příloha', mime: f.mime, size: Math.max(0, num(f.size)),
+      w: Math.max(0, num(f.w)) || 0, h: Math.max(0, num(f.h)) || 0,
+    }));
+  }
+  function isImg(f) { return /^image\//.test(f.mime); }
+  function filesLabel(k) { return k === 1 ? '1 příloha' : k < 5 ? k + ' přílohy' : k + ' příloh'; }
+  function fmtSize(b) { return b >= 1e6 ? (b / 1e6).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(b / 1e3)) + ' kB'; }
+  function b64ToBlob(b64, mime) {
+    const bin = atob(b64); const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return new Blob([u], { type: FILE_TYPES[mime] ? mime : 'application/octet-stream' });
+  }
+  function blobToB64(blob) {
+    return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = rej; r.readAsDataURL(blob); });
+  }
+  async function fileUrl(f) {
+    if (fileUrls.has(f.id)) return fileUrls.get(f.id);
+    let blob = null;
+    const ck = new Request(location.origin + location.pathname.replace(/[^/]*$/, '') + '__files/' + f.id);
+    try { const c = await caches.open('mapy-files'); const r = await c.match(ck); if (r) blob = await r.blob(); } catch (e) { /* bez cache */ }
+    if (!blob) {
+      const r = await rpc('mm_file_get', { p_key: key, p_id: f.id });
+      if (!r || !r.b64) throw new Error('missing');
+      blob = b64ToBlob(r.b64, f.mime);
+      try { const c = await caches.open('mapy-files'); await c.put(ck, new Response(blob)); } catch (e) { /* bez cache */ }
+    }
+    if (blob.type !== f.mime) blob = new Blob([blob], { type: FILE_TYPES[f.mime] ? f.mime : 'application/octet-stream' });
+    const u = URL.createObjectURL(blob); fileUrls.set(f.id, u); return u;
+  }
+  function loadImage(src) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; }); }
+  // Fotky se zmenší (nejdelší strana 2400 px), aby se rychle nahrály a nezabíraly místo.
+  async function prepareFile(file) {
+    let mime = file.type;
+    if (!FILE_TYPES[mime]) mime = EXT_TYPES[(file.name.split('.').pop() || '').toLowerCase()] || '';
+    const isPhoto = /^image\//.test(file.type) || mime.startsWith('image/');
+    if (!FILE_TYPES[mime] && !isPhoto) return { error: 'Tenhle typ souboru neumím uložit: ' + file.name + '. Jde obrázek, PDF, Word, Excel nebo PowerPoint.' };
+    let blob = file, w = 0, h = 0;
+    let name = file.name || 'priloha';
+    if (isPhoto && mime !== 'image/gif') {
+      const src = URL.createObjectURL(file);
+      try {
+        const img = await loadImage(src); w = img.naturalWidth; h = img.naturalHeight;
+        const big = Math.max(w, h) > 2400;
+        if (big || !FILE_TYPES[mime] || file.size > 1500000) {
+          const k = big ? 2400 / Math.max(w, h) : 1; w = Math.round(w * k); h = Math.round(h * k);
+          const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+          const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(img, 0, 0, w, h);
+          blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.86)); mime = 'image/jpeg';
+          name = name.replace(/\.[^.]+$/, '') + '.jpg';
+        }
+      } catch (e) { if (!FILE_TYPES[mime]) return { error: 'Obrázek ' + file.name + ' se nepodařilo načíst.' }; }
+      finally { URL.revokeObjectURL(src); }
+    }
+    if (!blob || blob.size > MAX_FILE) return { error: 'Soubor ' + file.name + ' je větší než 5 MB.' };
+    return { blob, mime, name: name.slice(0, 200), w, h };
+  }
+  async function attachFiles(nodeId, list) {
+    const files = [...(list || [])].slice(0, 10);
+    if (!files.length) return;
+    const mapId = ui.currentId;
+    if (!meta.rev) { await push(); if (!meta.rev) { toast('Přílohu jde přidat, až se mapy uloží na server.'); return; } }
+    toast(files.length === 1 ? 'Nahrávám přílohu…' : 'Nahrávám přílohy…');
+    let ok = 0;
+    for (const file of files) {
+      const p = await prepareFile(file);
+      if (p.error) { toast(p.error); continue; }
+      const id = uid();
+      let r = null;
+      try { r = await rpc('mm_file_put', { p_key: key, p_id: id, p_name: p.name, p_mime: p.mime, p_b64: await blobToB64(p.blob) }); }
+      catch (e) { toast(navigator.onLine ? 'Přílohu se nepodařilo nahrát.' : 'Přílohy jde nahrát jen s internetem.'); continue; }
+      if (!r || !r.ok) {
+        const why = { size: 'Soubor je větší než 5 MB.', type: 'Tenhle typ souboru neumím uložit.', full: 'Místo pro přílohy je plné. Smažte nějaké staré.', rate: 'Moc souborů najednou, zkuste to za minutu.' };
+        toast(why[r && r.reason] || 'Přílohu se nepodařilo nahrát.'); continue;
+      }
+      fileUrls.set(id, URL.createObjectURL(p.blob));
+      change(mm => { const g = findNode(mm.root, nodeId); if (g) g.node.files = filesOf(g.node).concat([{ id, name: p.name, mime: p.mime, size: p.blob.size, w: p.w, h: p.h }]); }, null, mapId);
+      ok++;
+    }
+    if (ok) { toast(ok === 1 ? 'Příloha je uložená.' : 'Přílohy jsou uložené.'); renderInspector(); }
+  }
+  function removeFile(nodeId, fid) {
+    change(mm => { const g = findNode(mm.root, nodeId); if (g) g.node.files = filesOf(g.node).filter(f => f.id !== fid); });
+    renderInspector(); toast('Příloha je odebraná.', 'Vrátit', undo);
+  }
+  function fileThumb(f, onOpen) {
+    const box = el('button', { class: 'att' + (isImg(f) ? ' img' : ''), type: 'button', title: f.name, onclick: onOpen });
+    if (isImg(f)) {
+      const im = el('img', { alt: f.name, loading: 'lazy' }); box.append(im);
+      fileUrl(f).then(u => { im.src = u; }).catch(() => { box.classList.add('missing'); box.replaceChildren(icon('file'), el('span', { text: 'Nedostupné' })); });
+    } else box.append(icon('file'), el('span', { class: 'att-ext', text: FILE_TYPES[f.mime].toUpperCase() }));
+    box.append(el('span', { class: 'att-name', text: f.name }));
+    return box;
+  }
+  function filesField(n) {
+    const id = n.id; const list = filesOf(n);
+    const inp = el('input', { type: 'file', multiple: true, hidden: true, accept: 'image/*,.pdf,.docx,.xlsx,.pptx', onchange: e => { attachFiles(id, e.target.files); e.target.value = ''; } });
+    const box = el('div', { class: 'field att-field' }, el('span', { class: 'lbl', text: 'Přílohy' }),
+      list.length ? el('div', { class: 'att-grid' }, list.map(f => fileThumb(f, () => openFile(id, f)))) : null,
+      el('button', { class: 'btn outline wide', type: 'button', onclick: () => inp.click() }, icon('plus'), list.length ? 'Přidat další' : 'Přidat obrázek nebo soubor'), inp,
+      list.length ? null : el('div', { class: 'hint', text: 'Sem můžete soubor i přetáhnout nebo vložit obrázek přes Cmd+V.' }));
+    box.addEventListener('dragover', e => { e.preventDefault(); box.classList.add('drop'); });
+    box.addEventListener('dragleave', () => box.classList.remove('drop'));
+    box.addEventListener('drop', e => { e.preventDefault(); box.classList.remove('drop'); attachFiles(id, e.dataTransfer.files); });
+    return box;
+  }
+  async function saveFile(f) {
+    try {
+      const u = await fileUrl(f); const blob = await fetch(u).then(r => r.blob());
+      const file = new File([blob], f.name, { type: f.mime });
+      if (navigator.canShare && navigator.canShare({ files: [file] }) && 'ontouchend' in document) { await navigator.share({ files: [file], title: f.name }); return; }
+      const a = el('a', { href: u, download: f.name }); document.body.append(a); a.click(); a.remove();
+    } catch (e) { if (!(e && e.name === 'AbortError')) toast('Soubor se nepodařilo stáhnout.'); }
+  }
+  function openFile(nodeId, f) {
+    if (!isImg(f) && f.mime !== 'application/pdf') { saveFile(f); return; }
+    const view = el('div', { class: 'lb-body' }, el('div', { class: 'lb-wait', text: 'Načítám…' }));
+    let close = () => {};
+    const bar = el('div', { class: 'lb-bar' },
+      el('div', { class: 'lb-title' }, el('b', { text: f.name }), el('span', { text: fmtSize(f.size) })),
+      el('button', { class: 'btn outline', type: 'button', onclick: () => saveFile(f) }, icon('download'), 'Stáhnout'),
+      el('button', { class: 'btn outline', type: 'button', onclick: () => fileUrl(f).then(u => window.open(u, '_blank', 'noopener')) }, 'Otevřít zvlášť'),
+      el('button', { class: 'btn outline danger', type: 'button', onclick: () => {
+        const c2 = openDialog('Odebrat přílohu?', el('div', { class: 'dlg-body' }, el('p', { text: '„' + f.name + '“ zmizí z položky. Hned potom to jde vrátit tlačítkem Vrátit.' })), [
+          { label: 'Nechat' }, { label: 'Odebrat', danger: true, fn: () => { close(); removeFile(nodeId, f.id); } }]);
+        return c2;
+      } }, icon('trash'), 'Odebrat'),
+      btnIcon('close', 'Zavřít', () => close()));
+    const lb = el('div', { class: 'lightbox', onclick: e => { if (e.target === lb || e.target === view) close(); } }, bar, view);
+    const onKey = e => { if (e.key === 'Escape' && !document.querySelector('.modal')) close(); };
+    close = () => { lb.remove(); document.removeEventListener('keydown', onKey); };
+    document.body.append(lb); document.addEventListener('keydown', onKey);
+    fileUrl(f).then(u => {
+      view.replaceChildren(isImg(f) ? el('img', { src: u, alt: f.name }) : el('iframe', { src: u, title: f.name }));
+    }).catch(() => view.replaceChildren(el('div', { class: 'lb-wait', text: 'Soubor není dostupný. Možná byl smazán, nebo chybí internet.' })));
+  }
+  // Úklid na serveru: smaže soubory, na které už žádná mapa neodkazuje (nejvýš jednou denně).
+  async function filesGc() {
+    try {
+      if (!meta.rev || meta.dirty) return;
+      const last = +localStorage.getItem('mm-files-gc') || 0;
+      if (Date.now() - last < 864e5) return;
+      const keep = [];
+      for (const id of Object.keys(ws.maps)) { const m = ws.maps[id]; if (m && m.root) walk(m.root, n => { for (const f of filesOf(n)) keep.push(f.id); }); }
+      if (keep.length > 2000) return;
+      await rpc('mm_file_gc', { p_key: key, p_keep: keep });
+      localStorage.setItem('mm-files-gc', String(Date.now()));
+    } catch (e) { /* zkusí se příště */ }
+  }
+  function onPaste(e) {
+    const files = e.clipboardData && e.clipboardData.files;
+    if (!files || !files.length || editing || ui.view !== 'map' || !selected || selected.kind !== 'node') return;
+    const m = cur(); const f = m && findNode(m.root, selected.id); if (!f || f.depth === 0) return;
+    e.preventDefault(); attachFiles(f.node.id, files);
+  }
+
   function placeField(n) {
     const id = n.id;
     const box = el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Místo na trase' }));
@@ -1917,6 +2092,7 @@
     dom.viewport.addEventListener('scroll', onViewportScroll);
     dom.viewport.addEventListener('gesturestart', onGestureStart);
     dom.viewport.addEventListener('gesturechange', onGestureChange);
+    document.addEventListener('paste', onPaste);
     document.addEventListener('keydown', onKey);
     window.addEventListener('resize', () => { if (lay && cam().z) applyCam(); });
 
@@ -1931,7 +2107,7 @@
     for (const id of Object.keys(ui.cams)) if (ui.cams[id]) ui.cams[id].fresh = true; // po spuštění vždy celá mapa
     renderAll();
     setSync('busy', 'Načítám');
-    pull();
+    pull().then(filesGc);
 
     if ('serviceWorker' in navigator && location.protocol === 'https:') {
       navigator.serviceWorker.register('sw.js').catch(() => {});
