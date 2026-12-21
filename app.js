@@ -900,11 +900,32 @@
     try { t.contentEditable = 'plaintext-only'; } catch (e) { t.contentEditable = 'true'; }
     if (t.contentEditable !== 'plaintext-only') t.contentEditable = 'true';
     t.classList.add('editing');
-    t.focus();
+    t.focus({ preventScroll: true });
+    revealEditing(t);
     const r = document.createRange(); r.selectNodeContents(t);
     const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
     t.addEventListener('keydown', onEditKey);
     t.addEventListener('blur', onEditBlur);
+  }
+  // Safari při psaní posouvá skrytý posuvník plátna, aby viděl kurzor; to rozhodí celou mapu.
+  // Posun proto vracíme na nulu a místo něj posuneme kameru.
+  function revealEditing(t) {
+    const vr = dom.viewport.getBoundingClientRect();
+    const insp = dom.inspector && !dom.inspector.hidden ? dom.inspector.getBoundingClientRect() : null;
+    const right = insp && insp.left > vr.left + 200 && insp.left < vr.right ? insp.left : vr.right;
+    const r = t.getBoundingClientRect(); const pad = 40; const c = cam();
+    let dx = 0, dy = 0;
+    if (r.right > right - pad) dx = (right - pad) - r.right;
+    if (r.left + dx < vr.left + pad) dx = (vr.left + pad) - r.left;
+    if (r.bottom > vr.bottom - pad) dy = (vr.bottom - pad) - r.bottom;
+    if (r.top + dy < vr.top + pad) dy = (vr.top + pad) - r.top;
+    if (dx || dy) { c.x += dx; c.y += dy; applyCam(); }
+  }
+  function onViewportScroll() {
+    const v = dom.viewport; const sx = v.scrollLeft, sy = v.scrollTop;
+    if (!sx && !sy) return;
+    v.scrollLeft = 0; v.scrollTop = 0;
+    const c = cam(); c.x -= sx; c.y -= sy; applyCam();
   }
   function onEditKey(e) {
     if (e.isComposing) return;
@@ -1893,6 +1914,7 @@
     window.addEventListener('pointercancel', onPointerUp);
     dom.viewport.addEventListener('click', onCanvasClick);
     dom.viewport.addEventListener('wheel', onWheel, { passive: false });
+    dom.viewport.addEventListener('scroll', onViewportScroll);
     dom.viewport.addEventListener('gesturestart', onGestureStart);
     dom.viewport.addEventListener('gesturechange', onGestureChange);
     document.addEventListener('keydown', onKey);
