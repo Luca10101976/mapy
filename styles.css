@@ -415,3 +415,4 @@ td.late input { color: var(--danger); font-weight: 600; }
 .rescue p { max-width: 520px; margin: 0; color: var(--muted); line-height: 1.5; }
 .rescue-acts { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
 .rescue small { color: #9ca3af; max-width: 520px; }
+.place-manual { margin-top: 2px; justify-content: center; }

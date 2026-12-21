@@ -1312,11 +1312,23 @@
   const ROUTE_URL = 'https://routing.openstreetmap.de/routed-foot/route/v1/driving/';
   const REFERRER = 'strict-origin-when-cross-origin';
   let lastGeo = 0;
-  async function geocode(q) {
+  // V mapových podkladech se některá místa jmenují jinak, než jak se jim běžně říká.
+  const GEO_SYNONYMS = [[/planet[aá]ri(um|a)/i, 'hvězdárna'], [/observato[rř]/i, 'hvězdárna'], [/\bZ[SŠ]\b/, 'základní škola'], [/\bMŠ\b/, 'mateřská škola']];
+  async function geocode(q, near) {
+    let list = await geocodeOnce(q, near);
+    if (!list.length) {
+      let q2 = q; for (const [re, to] of GEO_SYNONYMS) q2 = q2.replace(re, to);
+      if (q2 !== q) list = await geocodeOnce(q2, near);
+    }
+    return list;
+  }
+  async function geocodeOnce(q, near) {
     const wait = lastGeo + 1100 - Date.now();
     if (wait > 0) await new Promise(r => setTimeout(r, wait));
     lastGeo = Date.now();
-    const u = GEO_URL + '?' + new URLSearchParams({ q, format: 'jsonv2', limit: '5', countrycodes: 'cz,sk', 'accept-language': 'cs' });
+    const prm = { q, format: 'jsonv2', limit: '5', countrycodes: 'cz,sk', 'accept-language': 'cs' };
+    if (near) prm.viewbox = [near.lng - 0.15, near.lat + 0.1, near.lng + 0.15, near.lat - 0.1].map(x => x.toFixed(4)).join(','); // přednost výsledkům poblíž ostatních zastávek
+    const u = GEO_URL + '?' + new URLSearchParams(prm);
     const r = await fetch(u, { referrerPolicy: REFERRER });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const list = await r.json();
@@ -1382,7 +1394,7 @@
     return leafletReady;
   }
 
-  const rv = { map: null, layer: null, fitKey: '', placing: null, seq: 0 };
+  const rv = { map: null, layer: null, fitKey: '', placing: null, focus: null, seq: 0 };
   function renderRoute() {
     const v = dom.routeView;
     const m = cur();
@@ -1446,21 +1458,30 @@
           change(mm => { const f = findNode(mm.root, id); if (f && f.node.place) { f.node.place.lat = +ll.lat.toFixed(6); f.node.place.lng = +ll.lng.toFixed(6); } });
         });
       });
+      if (rv.focus) {
+        const fs = stops.find(s => s.n.id === rv.focus); rv.focus = null;
+        if (fs) {
+          map.setView([fs.n.place.lat, fs.n.place.lng], 17);
+          layer.eachLayer(l => { if (l.getLatLng && l.getLatLng().lat === fs.n.place.lat && l.getLatLng().lng === fs.n.place.lng && l.openTooltip) l.openTooltip(); });
+        }
+      }
       map.on('click', e => {
         if (!rv.placing) return;
         const id = rv.placing; rv.placing = null;
+        rv.focus = id;
         change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = { name: 'Vlastní bod na mapě', lat: +e.latlng.lat.toFixed(6), lng: +e.latlng.lng.toFixed(6) }; });
+        toast('Místo je uložené.');
       });
       if (pts.length >= 2) {
         stats.textContent = stops.length + ' zastávek · počítám pěší trasu…';
         walkingRoute(stops.map(s => s.n.place)).then(rt => {
           if (seq !== rv.seq) return;
-          L.polyline(rt.line, { color: '#2563eb', weight: 4, opacity: 0.85 }).addTo(layer);
+          L.polyline(rt.line, { color: '#2563eb', weight: 4, opacity: 0.85, interactive: false }).addTo(layer);
           stats.textContent = stops.length + ' zastávek · ' + fmtKm(rt.dist) + ' · asi ' + fmtMin(rt.dur) + ' chůze';
           rt.legs.forEach((d, i) => { const e = v.querySelector('[data-leg="' + (i + 1) + '"]'); if (e) e.textContent = fmtKm(d) + ' od předchozí'; });
         }).catch(() => {
           if (seq !== rv.seq) return;
-          L.polyline(pts, { color: '#2563eb', weight: 3, opacity: 0.7, dashArray: '6 8' }).addTo(layer);
+          L.polyline(pts, { color: '#2563eb', weight: 3, opacity: 0.7, dashArray: '6 8', interactive: false }).addTo(layer);
           stats.textContent = stops.length + ' zastávek · pěší trasu se nepodařilo spočítat, ukazuji přímé spojnice';
         });
       }
@@ -1632,6 +1653,18 @@
     e.preventDefault(); attachFiles(f.node.id, files);
   }
 
+  // Přepne na Trasu a ukáže zastávku na mapě (nebo čeká na klepnutí do mapy).
+  function showOnRoute(id, placing) {
+    if (editing) finishEdit(true);
+    ui.view = 'route'; saveUi();
+    rv.placing = placing ? id : null; rv.focus = placing ? null : id;
+    renderMain(); renderInspector(); updateToolbar();
+    if (placing) toast('Klepněte do mapy na místo, kam bod patří.');
+  }
+  function stopsCenter(m) {
+    const st = stopsOf(m); if (!st.length) return null;
+    return { lat: st.reduce((a, s) => a + s.n.place.lat, 0) / st.length, lng: st.reduce((a, s) => a + s.n.place.lng, 0) / st.length };
+  }
   function placeField(n) {
     const id = n.id;
     const box = el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Místo na trase' }));
@@ -1640,7 +1673,7 @@
       box.append(el('div', { class: 'place-box' },
         el('div', null, el('b', { text: 'Zastávka ' + stopNumber(m, id) }), el('div', { class: 'pl', text: n.place.name })),
         el('div', { class: 'place-acts' },
-          el('button', { class: 'btn outline', type: 'button', onclick: () => { ui.view = 'route'; saveUi(); renderMain(); renderInspector(); updateToolbar(); } }, 'Ukázat na trase'),
+          el('button', { class: 'btn outline', type: 'button', onclick: () => showOnRoute(id) }, 'Ukázat na mapě'),
           el('button', { class: 'btn outline danger', type: 'button', onclick: () => { change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = null; }); renderInspector(); } }, 'Odebrat'))));
       return box;
     }
@@ -1650,19 +1683,21 @@
       const q = input.value.trim(); if (q.length < 3) { toast('Napište adresu nebo název místa.'); return; }
       results.replaceChildren(el('div', { class: 'muted', text: 'Hledám…' }));
       try {
-        const list = await geocode(q);
+        const list = await geocode(q, stopsCenter(cur()));
         results.replaceChildren();
-        if (!list.length) { results.append(el('div', { class: 'muted', text: 'Nic nenalezeno. Zkuste přidat město, nebo zastávku umístěte v pohledu Trasa.' })); return; }
+        if (!list.length) { results.append(el('div', { class: 'muted', text: 'Nic nenalezeno. Zkuste napsat ulici a město, nebo bod umístěte ručně tlačítkem níž.' })); return; }
         for (const x of list) {
           results.append(el('button', { type: 'button', class: 'geo-hit', text: x.name, onclick: () => {
             change(mm => { const f = findNode(mm.root, id); if (f) f.node.place = { name: x.name, lat: +x.lat.toFixed(6), lng: +x.lng.toFixed(6) }; });
-            renderInspector();
+            toast('Místo je uložené.');
+            showOnRoute(id);
           } }));
         }
       } catch (e) { results.replaceChildren(el('div', { class: 'muted', text: 'Hledání se nepovedlo. Zkuste to za chvíli.' })); }
     };
     input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); go(); } });
-    box.append(el('div', { class: 'copy-row' }, input, el('button', { class: 'btn outline', type: 'button', onclick: go }, 'Najít')), results);
+    box.append(el('div', { class: 'copy-row' }, input, el('button', { class: 'btn outline', type: 'button', onclick: go }, 'Najít')), results,
+      el('button', { class: 'btn outline wide place-manual', type: 'button', onclick: () => showOnRoute(id, true) }, icon('pin'), 'Umístit ručně klepnutím do mapy'));
     return box;
   }
 
