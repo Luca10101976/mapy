@@ -1253,12 +1253,23 @@
       .filter(x => Number.isFinite(x.lat) && Number.isFinite(x.lng));
   }
   function shortPlace(p) { return p && p.name ? p.name.split(',').slice(0, 2).join(',').trim() : ''; }
+  // Když název začíná číslem („3. Radnice“), zastávka nese to číslo a trasa jde podle něj.
+  const OWN_NUM_RE = /^\s*(\d{1,3})\s*[.)]\s+/;
+  function ownNum(n) { const mt = String(n.text || '').match(OWN_NUM_RE); return mt ? +mt[1] : null; }
   function stopsOf(m) {
     const out = [];
-    walk(m.root, (n, depth) => { if (n.place) out.push({ n, depth }); });
+    walk(m.root, (n, depth) => { if (n.place) out.push({ n, depth, own: ownNum(n), i: out.length }); });
+    out.sort((a, b) => (a.own == null ? 1e6 + a.i : a.own) - (b.own == null ? 1e6 + b.i : b.own));
+    const used = new Set(out.filter(s => s.own != null).map(s => s.own));
+    let next = 1;
+    for (const s of out) {
+      if (s.own != null) { s.label = String(s.own); continue; }
+      while (used.has(next)) next++;
+      s.label = String(next); used.add(next);
+    }
     return out;
   }
-  function stopNumber(m, id) { const i = stopsOf(m).findIndex(s => s.n.id === id); return i < 0 ? 0 : i + 1; }
+  function stopNumber(m, id) { const s = stopsOf(m).find(x => x.n.id === id); return s ? s.label : ''; }
 
   const routeCache = new Map(Object.entries(loadJSON('mm-routes-v1', {})));
   function saveRouteCache() {
@@ -1318,7 +1329,7 @@
     const ol = el('ol', { class: 'stops' });
     stops.forEach((s, i) => {
       ol.append(el('li', { class: 'stop', onclick: () => { if (rv.map) rv.map.setView([s.n.place.lat, s.n.place.lng], Math.max(rv.map.getZoom(), 17)); } },
-        el('span', { class: 'num', text: String(i + 1) }),
+        el('span', { class: 'num', text: s.label }),
         el('span', { class: 'body' }, el('b', { text: s.n.text || 'Bez názvu' }), el('span', { class: 'pl', text: shortPlace(s.n.place) }), el('span', { class: 'leg', dataset: { leg: String(i) } }))));
     });
     side.append(ol);
@@ -1331,7 +1342,7 @@
           el('button', { class: 'btn outline', type: 'button', onclick: () => { rv.placing = placing ? null : n.id; renderRoute(); if (!placing) toast('Klepněte do mapy na místo zastávky.'); } }, placing ? 'Zrušit' : 'Umístit')));
       }
     }
-    side.append(el('p', { class: 'route-help', text: 'Pořadí zastávek odpovídá pořadí v mapě. Špendlík jde přetáhnout na přesné místo. Pěší trasa: OpenStreetMap.' }));
+    side.append(el('p', { class: 'route-help', text: 'Zastávky jdou podle čísla na začátku názvu (1., 2., …), ostatní podle pořadí v mapě. Špendlík jde přetáhnout na přesné místo. Pěší trasa: OpenStreetMap.' }));
     const holder = el('div', { id: 'routeMap', class: rv.placing ? 'placing' : '' });
     v.replaceChildren(side, holder);
 
@@ -1356,9 +1367,9 @@
       rv.fitKey = key;
       map.on('moveend', () => { rv.lastView = { c: map.getCenter(), z: map.getZoom() }; });
       stops.forEach((s, i) => {
-        const icon = L.divIcon({ className: 'stop-icon', html: String(i + 1), iconSize: [28, 28], iconAnchor: [14, 14] });
+        const icon = L.divIcon({ className: 'stop-icon', html: s.label, iconSize: [28, 28], iconAnchor: [14, 14] });
         const mk = L.marker([s.n.place.lat, s.n.place.lng], { icon, draggable: true, keyboard: false }).addTo(layer);
-        mk.bindTooltip(el('span', { text: (i + 1) + '. ' + (s.n.text || '') }), { direction: 'top', offset: [0, -14] });
+        mk.bindTooltip(el('span', { text: s.own != null ? (s.n.text || '') : s.label + '. ' + (s.n.text || '') }), { direction: 'top', offset: [0, -14] });
         mk.on('dragend', () => {
           const ll = mk.getLatLng(); const id = s.n.id;
           change(mm => { const f = findNode(mm.root, id); if (f && f.node.place) { f.node.place.lat = +ll.lat.toFixed(6); f.node.place.lng = +ll.lng.toFixed(6); } });
