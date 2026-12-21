@@ -41,6 +41,14 @@
     { v: 'low', label: 'Nízká' },
   ];
   const PRIO_LABEL = Object.fromEntries(PRIOS.map(p => [p.v, p.label]));
+  const TAGS = [
+    { v: '', label: 'Bez štítku' },
+    { v: 'pomucka', label: 'Herní pomůcka' },
+    { v: 'kod', label: 'Kód' },
+    { v: 'ukol', label: 'Úkol' },
+    { v: 'obecne', label: 'Obecné' },
+  ];
+  const TAG_LABEL = Object.fromEntries(TAGS.map(t => [t.v, t.label]));
   const PRIO_RANK = { high: 0, mid: 1, low: 2, '': 3 };
   const COLORS = [
     { v: 'blue', hex: '#2563eb', soft: '#bfd3fb', label: 'Modrá' },
@@ -195,6 +203,7 @@
       place: validPlace(n.place),
       files: validFiles(n.files),
       card: depth >= 2 && !!n.card,
+      tag: TAG_LABEL[n.tag] !== undefined ? n.tag : '',
       children: [],
     };
     keepUnknown(n, out);
@@ -737,6 +746,7 @@
   }
   function metaRow(n, today) {
     const parts = [];
+    if (n.tag) parts.push(el('span', { class: 'tag t-' + n.tag, text: TAG_LABEL[n.tag] }));
     if (n.status) parts.push(el('span', null, el('i', { class: 'sdot s-' + n.status }), STATUS_LABEL[n.status]));
     if (n.cat) parts.push(el('span', { class: 'cat', text: n.cat }));
     if (n.place) parts.push(el('span', { class: 'place' }, icon('pin'), shortPlace(n.place)));
@@ -1063,6 +1073,7 @@
       if (g.depth === 1) n.color = nextColor(mm);
       n.cat = g.node.cat;
       if (g.node.card) n.card = true;
+      if (g.node.tag) n.tag = g.node.tag; // další položka v seznamu dostane stejný štítek
       g.parent.children.splice(g.index + 1, 0, n); newId = n.id;
     });
     if (!newId) return;
@@ -1158,6 +1169,9 @@
         onchange: e => { const nt = e.target.value.trim(); if (f.depth > 0 && textAtFocus && nt && nt !== textAtFocus) offerDocRename(m.id, textAtFocus, nt); textAtFocus = e.target.value; } })));
       p.append(field(f.depth === 0 ? 'Popis pod tématem' : 'Poznámka', el('textarea', { class: 'big', value: n.note, maxlength: 20000, oninput: set('note', true), placeholder: 'Podrobnosti, odkazy, souvislosti' })));
       if (f.depth > 0) {
+        p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Štítek' }), el('div', { class: 'seg' }, TAGS.map(t =>
+          el('button', { type: 'button', class: (n.tag || '') === t.v ? 'on' : '', onclick: () => { change(mm => { const g = findNode(mm.root, id); if (g) g.node.tag = t.v; }); renderInspector(); } },
+            t.v ? el('i', { class: 'tdot t-' + t.v }) : null, t.label)))));
         p.append(el('div', { class: 'field' }, el('span', { class: 'lbl', text: 'Stav' }), el('div', { class: 'seg' }, STATUSES.map(s =>
           el('button', { type: 'button', class: n.status === s.v ? 'on' : '', onclick: () => { change(mm => { const g = findNode(mm.root, id); if (g) g.node.status = s.v; }); renderInspector(); } },
             s.v ? el('i', { class: 'sdot s-' + s.v }) : null, s.label)))));
@@ -1217,7 +1231,7 @@
   // ---------------------------------------------------------------- tasks view
   function renderTasks() {
     const v = dom.tasksView; v.replaceChildren();
-    const f = Object.assign({ scope: 'all', status: 'open', owner: '', cat: '', q: '', only: 'tasks', kpi: '' }, ui.taskFilter);
+    const f = Object.assign({ scope: 'all', status: 'open', owner: '', cat: '', tag: '', q: '', only: 'tasks', kpi: '' }, ui.taskFilter);
     const today = todayStr(), week = addDays(today, 7);
     const rows = [];
     for (const m of liveMaps()) {
@@ -1245,6 +1259,7 @@
       sel([['open', 'Neuzavřené'], ['all', 'Všechny stavy']].concat(STATUSES.filter(s => s.v).map(s => [s.v, s.label])), f.status, x => setF({ status: x })),
       sel([['', 'Všechny kategorie'], ['-', 'Bez kategorie']].concat(cats().map(o => [o, o])), f.cat, x => setF({ cat: x })),
       sel([['', 'Kdokoli']].concat(ownerList.map(o => [o, o])), f.owner, x => setF({ owner: x })),
+      sel([['', 'Všechny štítky']].concat(TAGS.filter(t => t.v).map(t => [t.v, t.label])), f.tag || '', x => setF({ tag: x })),
       sel([['tasks', 'Jen úkoly (stav, osoba nebo termín)'], ['all', 'Všechny položky map']], f.only, x => setF({ only: x }))));
     const tableHost = el('div');
     v.append(tableHost);
@@ -1256,6 +1271,7 @@
         if (ff.status === 'open' && isClosed(n)) return false;
         if (ff.status !== 'open' && ff.status !== 'all' && n.status !== ff.status) return false;
         if (ff.owner && n.owner !== ff.owner) return false;
+        if (ff.tag && n.tag !== ff.tag) return false;
         if (ff.cat === '-' ? n.cat : (ff.cat && n.cat !== ff.cat)) return false;
         if (ff.kpi === 'open' && isClosed(n)) return false;
         if (ff.kpi === 'late' && !isLate(n, today)) return false;
