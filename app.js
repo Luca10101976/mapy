@@ -746,7 +746,6 @@
   }
   function metaRow(n, today) {
     const parts = [];
-    if (n.tag) parts.push(el('span', { class: 'tag t-' + n.tag, text: TAG_LABEL[n.tag] }));
     if (n.status) parts.push(el('span', null, el('i', { class: 'sdot s-' + n.status }), STATUS_LABEL[n.status]));
     if (n.cat) parts.push(el('span', { class: 'cat', text: n.cat }));
     if (n.place) parts.push(el('span', { class: 'place' }, icon('pin'), shortPlace(n.place)));
@@ -758,12 +757,14 @@
     if (n.prio === 'high') parts.push(el('span', { class: 'hi', text: 'Vysoká priorita' }));
     return parts.length ? el('div', { class: 'meta' }, parts) : null;
   }
+  function tagRow(n) { return n.tag ? el('div', { class: 'tag-row' }, el('span', { class: 'tag t-' + n.tag, text: TAG_LABEL[n.tag] })) : null; }
   function buildItems(children, depth, today) {
     const ul = el('ul', { class: 'items' });
     for (const n of children) {
       if (n.card) continue; // samostatná karta se kreslí vedle, napojená čárou
       const li = el('li', { class: 'item depth' + depth + (isClosed(n) ? ' done' : '') },
         el('div', { class: 'item-main', dataset: { id: n.id } },
+          tagRow(n),
           el('div', { class: 'itext', dataset: { textFor: n.id, ph: 'Napište text' }, text: n.text }),
           ui.showNotes && n.note ? el('div', { class: 'inote', text: n.note }) : null,
           metaRow(n, today)));
@@ -778,9 +779,10 @@
     const col = COLOR[(top || n).color] || COLOR.slate;
     let total = 0, done = 0;
     walk(n, (x, d) => { if (d > 0 && x.status && x.status !== 'drop') { total++; if (x.status === 'done') done++; } });
-    const card = el('div', { class: 'card' + (n.card ? ' sub' : '') + (n.collapsed ? ' collapsed' : ''), dataset: { id: n.id } },
+    const card = el('div', { class: 'card' + (n.card ? ' sub' : '') + (n.collapsed ? ' collapsed' : '') + (n.tag ? ' tagged' : ''), dataset: { id: n.id } },
+      n.tag ? el('div', { class: 'card-tags' }, el('span', { class: 'tag t-' + n.tag, text: TAG_LABEL[n.tag] })) : null,
       el('div', { class: 'card-head' },
-        el('div', { class: 'ttl', dataset: { textFor: n.id, ph: n.card ? 'Název karty' : 'Název větve' }, text: n.text }),
+        el('div', { class: 'ttl', dataset: { textFor: n.id, ph: n.tag ? '' : n.card ? 'Název karty' : 'Název větve' }, text: n.text }),
         n.children.length ? el('button', { class: 'collapse-btn', type: 'button', title: n.collapsed ? 'Rozbalit' : 'Sbalit', dataset: { act: 'collapse' } }, icon('chevron')) : null),
       (ui.showNotes && n.note) || metaRow(n, today) ? el('div', { class: 'card-sub' }, ui.showNotes && n.note ? el('div', { class: 'inote', text: n.note }) : null, metaRow(n, today)) : null,
       total ? el('div', { class: 'progress' }, el('div', { class: 'bar' }, el('i', { style: { width: Math.round(done / total * 100) + '%' } })), done + ' z ' + total + ' hotovo') : null,
@@ -875,7 +877,7 @@
       return;
     }
     if (pointers.size > 2) return;
-    const head = e.target.closest('.card-head');
+    const head = e.target.closest('.card-head, .card-tags');
     const card = head && head.closest('.card');
     if (card) gesture = { type: 'drag', id: card.dataset.id, el: card, sx: e.clientX, sy: e.clientY, moved: false, b0: Object.assign({}, lay.boxes.get(card.dataset.id)) };
     else gesture = { type: 'pan', sx: e.clientX, sy: e.clientY, c0: { x: c.x, y: c.y }, moved: false };
@@ -1163,6 +1165,10 @@
       const set = (k, coalesce) => e => change(mm => { const g = findNode(mm.root, id); if (g) g.node[k] = e.target.value; }, { coalesce: coalesce ? k + ':' + id : null });
       const title = f.depth === 0 ? 'Střed mapy' : f.depth === 1 ? 'Větev' : n.card ? 'Karta' : 'Položka';
       p.append(head(title));
+      if (f.depth >= 2) { // ať je vidět, ve které kartě položka je
+        const path = []; let x = f; while (x && x.depth > 1) { x = findNode(m.root, x.parent.id); if (x) path.unshift(x.node.text || 'bez názvu'); }
+        p.append(el('div', { class: 'insp-path', text: 'V kartě: ' + path.join(' › ') }));
+      }
       let textAtFocus = n.text;
       p.append(field(f.depth === 0 ? 'Hlavní téma' : 'Text', el('textarea', { value: n.text, maxlength: 2000, oninput: set('text', true),
         onfocus: e => { textAtFocus = e.target.value; },
@@ -1357,7 +1363,7 @@
   function ownNum(n) { const mt = String(n.text || '').match(OWN_NUM_RE); return mt ? +mt[1] : null; }
   function stopsOf(m) {
     const out = [];
-    walk(m.root, (n, depth) => { if (n.place) out.push({ n, depth, own: ownNum(n), i: out.length }); });
+    walk(m.root, (n, depth, parent) => { if (n.place) out.push({ n, depth, own: ownNum(n), i: out.length, title: n.text || (parent && parent !== m.root && parent.text ? 'Položka v „' + parent.text + '“' : 'Bez názvu') }); });
     out.sort((a, b) => (a.own == null ? 1e6 + a.i : a.own) - (b.own == null ? 1e6 + b.i : b.own));
     const used = new Set(out.filter(s => s.own != null).map(s => s.own));
     let next = 1;
@@ -1429,7 +1435,7 @@
     stops.forEach((s, i) => {
       ol.append(el('li', { class: 'stop', onclick: () => { if (rv.map) rv.map.setView([s.n.place.lat, s.n.place.lng], Math.max(rv.map.getZoom(), 17)); } },
         el('span', { class: 'num', text: s.label }),
-        el('span', { class: 'body' }, el('b', { text: s.n.text || 'Bez názvu' }), el('span', { class: 'pl', text: shortPlace(s.n.place) }), el('span', { class: 'leg', dataset: { leg: String(i) } }))));
+        el('span', { class: 'body' }, el('b', { text: s.title }), el('span', { class: 'pl', text: shortPlace(s.n.place) }), el('span', { class: 'leg', dataset: { leg: String(i) } }))));
     });
     side.append(ol);
     if (missing.length) {
@@ -1468,7 +1474,7 @@
       stops.forEach((s, i) => {
         const icon = L.divIcon({ className: 'stop-icon', html: s.label, iconSize: [28, 28], iconAnchor: [14, 14] });
         const mk = L.marker([s.n.place.lat, s.n.place.lng], { icon, draggable: true, keyboard: false }).addTo(layer);
-        mk.bindTooltip(el('span', { text: s.own != null ? (s.n.text || '') : s.label + '. ' + (s.n.text || '') }), { direction: 'top', offset: [0, -14] });
+        mk.bindTooltip(el('span', { text: s.own != null ? s.title : s.label + '. ' + s.title }), { direction: 'top', offset: [0, -14] });
         mk.on('dragend', () => {
           const ll = mk.getLatLng(); const id = s.n.id;
           change(mm => { const f = findNode(mm.root, id); if (f && f.node.place) { f.node.place.lat = +ll.lat.toFixed(6); f.node.place.lng = +ll.lng.toFixed(6); } });
