@@ -12,6 +12,15 @@
   const LS = { ws: 'mm-ws-v1', meta: 'mm-meta-v1', key: 'mm-key', ui: 'mm-ui-v1' };
   const KEY_RE = /^[A-Za-z0-9_-]{32,64}$/;
   const ID_RE = /^[A-Za-z0-9_-]{4,40}$/;
+  // Typy příloh (musí být definované dřív, než se při startu načtou data map).
+  const FILE_TYPES = {
+    'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'application/pdf': 'pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  };
+  const EXT_TYPES = Object.fromEntries(Object.entries(FILE_TYPES).map(([k, v]) => [v, k]));
+  EXT_TYPES.jpeg = 'image/jpeg';
   const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
   const SVGNS = 'http://www.w3.org/2000/svg';
 
@@ -1400,14 +1409,6 @@
   // Pole „Místo“ v pravém panelu
   // ---------------------------------------------------------------- přílohy (obrázky, PDF, dokumenty)
   // Data souborů leží v samostatné tabulce mm_files; v mapě je u položky jen popis (id, název, typ, velikost).
-  const FILE_TYPES = {
-    'image/jpeg': 'jpg', 'image/png': 'png', 'image/gif': 'gif', 'image/webp': 'webp', 'application/pdf': 'pdf',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
-    'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
-  };
-  const EXT_TYPES = Object.fromEntries(Object.entries(FILE_TYPES).map(([k, v]) => [v, k]));
-  EXT_TYPES.jpeg = 'image/jpeg';
   const MAX_FILE = 5000000;
   const fileUrls = new Map();
   function filesOf(n) { return Array.isArray(n.files) ? n.files : []; }
